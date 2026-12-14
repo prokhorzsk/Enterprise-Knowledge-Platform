@@ -1,13 +1,13 @@
 # MVP Architecture
 
-**Status:** Proposed, pending review by both contributors. Nothing described here is implemented yet.
+**Status:** Revised after architecture review, pending approval by both contributors. Nothing described here is implemented yet.
 **Tracking issue:** [#2 Design initial architecture and data model](https://github.com/prokhorzsk/Enterprise-Knowledge-Platform/issues/2)
 
-This document explains how the MVP meets the [requirements](requirements.md) (FR, NFR and AC numbers refer to them). The schema is in [data-model.md](data-model.md) and the HTTP contract is in [api.md](api.md).
+This document explains how the MVP meets the [requirements](requirements.md) (FR, NFR and AC numbers refer to them). The schema and database roles are in [data-model.md](data-model.md), and the HTTP contract is in [api.md](api.md). [Section 10](#10-requirements-coverage) maps components to requirements.
 
 ## 1. Overview
 
-The system is a modular monolith: one Python codebase and one container image, run as two processes. The **API** serves requests, and the **worker** processes documents in the background. PostgreSQL is the only stateful component. It holds users, original files, the task queue, text chunks and vectors.
+The system is a modular monolith: one Python codebase and one container image, run as two services. The **API** serves requests, and the **worker** processes documents in the background. PostgreSQL is the only stateful component. It holds users, original files, the task queue, text chunks and vectors.
 
 ```mermaid
 flowchart LR
@@ -15,9 +15,14 @@ flowchart LR
     operator["Operator"]
 
     subgraph deployment["Deployment"]
-        api["API process<br/>FastAPI + local embedding model"]
-        worker["Worker process<br/>processing, recovery, cleanup<br/>+ local embedding model"]
-        extractor["Extraction subprocess<br/>one per document"]
+        subgraph apiservice["API service"]
+            api["API process<br/>FastAPI"]
+            qembed["Query embedding<br/>subprocess"]
+        end
+        subgraph workerservice["Worker service"]
+            worker["Supervisor<br/>queue, limits, publishing,<br/>recovery, cleanup"]
+            pipeline["Pipeline subprocess<br/>one per document:<br/>extract, split, embed"]
+        end
         cli["Operator script"]
         db[("PostgreSQL + pgvector<br/>users, files, queue,<br/>chunks, vectors")]
     end
@@ -25,12 +30,12 @@ flowchart LR
     claude["Claude API<br/>(external)"]
 
     client -->|HTTPS, bearer token| api
-    api <--> db
+    api <--> qembed
+    api <-->|role ekp_api| db
     api -->|"question + up to 5 chunks"| claude
-    worker <--> db
-    worker -->|file| extractor
-    extractor -->|text by page| worker
-    operator --> cli --> db
+    worker <-->|role ekp_worker| db
+    worker <-->|"file in, chunks out"| pipeline
+    operator --> cli -->|role ekp_operator| db
 ```
 
 Keeping all state in one database is the choice that simplifies the rest. Accepting an upload, publishing an index and deleting a document are each a single transaction, so no failure can leave a file, a queue entry and an index out of step.
@@ -40,35 +45,42 @@ Keeping all state in one database is the choice that simplifies the rest. Accept
 | Component | Responsibility |
 | --- | --- |
 | API | Authentication, roles, upload checks, document endpoints, search, answers |
-| Worker | Takes documents from the queue, extracts, splits, embeds and publishes them. Also recovers interrupted work and removes deleted documents |
-| Extraction subprocess | Parses one untrusted file, under memory and time limits |
+| Query embedding subprocess | Turns questions and search queries into vectors. Can be stopped and restarted if it hangs |
+| Worker supervisor | Takes documents from the queue, enforces limits, publishes results, recovers interrupted work, removes deleted documents. Never parses files or runs the embedding model itself |
+| Pipeline subprocess | Extracts, splits and embeds one untrusted file, under hard limits and without credentials |
 | Operator script | Creates tenants and users, issues and revokes tokens, starts re-indexing |
-| PostgreSQL + pgvector | All persistent state, and vector search |
+| PostgreSQL + pgvector | All persistent state, vector search and Row-Level Security |
 | Claude API | Writes answers from the supplied chunks |
 
-Code modules follow the same lines: `auth`, `documents`, `ingestion`, `retrieval`, `answers` and `operator`. Two small interfaces, `Embedder` and `AnswerModel`, isolate the models. Automated tests replace them with simulated versions, so no paid service is called (NFR-11).
+Code modules follow the same lines: `auth`, `documents`, `ingestion`, `retrieval`, `answers`, `evaluation` and `operator`. Two small interfaces, `Embedder` and `AnswerModel`, isolate the models. Automated tests replace them with simulated versions, so no paid service is called (NFR-11).
 
 ## 2. Technology stack
 
-| Area | Choice | Reason |
-| --- | --- | --- |
-| Language and API | Python, FastAPI, Pydantic | Set by issue #3. Produces the interactive API documentation |
-| Database | PostgreSQL 17 or later with pgvector | Set by issue #3. One store for data, vectors and the queue |
-| Database access | SQLAlchemy Core, psycopg 3, Alembic | Explicit SQL for locking and vector queries; versioned migrations |
-| PDF text | pypdfium2 | Uses PDFium, the PDF engine from Chromium, under a permissive licence. PyMuPDF is AGPL or commercial |
-| Embeddings | `BAAI/bge-small-en-v1.5` through FastEmbed | See [D1](#d1-embedding-model) |
-| Answers | Claude Opus 5.5 through the official `anthropic` SDK | See [D2](#d2-answer-model) |
-| Local environment | Docker Compose: `db`, `migrate`, `api`, `worker` | One command to start |
+Issue [#3](https://github.com/prokhorzsk/Enterprise-Knowledge-Platform/issues/3) requires FastAPI, PostgreSQL and Docker Compose but names no versions and does not mention pgvector. The table below is the version baseline proposed for issue #3. The listed versions were current on 13 December 2026. Issue #3 pins exact versions in a lock file, and updates then go through pull requests.
 
-Exact versions are pinned in issue #3. The embedding model files are built into the image, so nothing is downloaded at run time.
+| Area | Choice | Version line | Reason |
+| --- | --- | --- | --- |
+| Language | Python | 3.13 | Supported by every library below, and has bug fixes behind it. 3.14 and 3.15 can follow once all of them are confirmed to work |
+| Database | PostgreSQL | 18 | Mature current version. Version 19 was released only in November 2026. At least 17 is required for `transaction_timeout` |
+| Vectors | pgvector | 1.0 | Image `pgvector/pgvector:1.0.0-pg18` contains both |
+| API | FastAPI, Pydantic, Uvicorn | 0.168, 2.14, 0.56 | FastAPI is set by issue #3 and produces the API documentation |
+| Database access | SQLAlchemy Core, psycopg, Alembic | 2.1, 3.3, 1.20 | Explicit SQL for locking and vector queries; versioned migrations |
+| PDF text | pypdfium2 | 5.15 | Uses PDFium, the PDF engine from Chromium, under a permissive licence. PyMuPDF is AGPL or commercial |
+| Embeddings | FastEmbed with `BAAI/bge-small-en-v1.5` | 0.9 | See [D1](#d1-embedding-model) |
+| Answers | `anthropic` SDK | 2.20 | Version 2 uses the Claude API version `2026-10-21`. See [D2](#d2-answer-model) |
+| Local environment | Docker Compose: `db`, `migrate`, `api`, `worker` | | One command to start |
+
+The embedding model files are built into the image at a fixed revision, so nothing is downloaded at run time.
+
+A fresh clone must start without a paid account (NFR-12, issue #3). `.env.example` therefore contains a provisional answer threshold, marked as not calibrated, and no API key. Without a key, everything except answers works, and answers return 503 `model_unavailable`.
 
 ## 3. Document processing
 
 ### Upload
 
-1. Before the request body is read, middleware authenticates the caller and checks the role. It counts bytes as they arrive and stops at the size limit. This must happen in middleware because FastAPI reads a form body before it runs endpoint dependencies.
+1. Middleware authenticates the caller and checks the role before the request body is read. It counts bytes as they arrive and stops at the size limit. This must happen in middleware because FastAPI reads a form body before it runs endpoint dependencies.
 2. The API checks type and encoding and calculates the SHA-256 hash of the content.
-3. One transaction stores the document and its file, as shown below. The committed row with status `queued` is also the queue entry.
+3. One transaction stores the document and its file. The committed row with status `queued` is also the queue entry.
 
 ```mermaid
 sequenceDiagram
@@ -77,12 +89,12 @@ sequenceDiagram
     participant D as PostgreSQL
     C->>A: POST /v1/documents
     A->>A: Authenticate, check role, size, type, encoding
-    A->>D: BEGIN, lock the tenant row
+    A->>D: BEGIN, set tenant, lock the tenant's queue
     A->>D: Find an active document with the same hash
     alt Already exists
         A->>D: COMMIT
         A-->>C: 200 with the existing document
-    else Queue is full
+    else 100 documents queued or processing
         A->>D: ROLLBACK
         A-->>C: 429 queue_full
     else New file
@@ -92,7 +104,9 @@ sequenceDiagram
     end
 ```
 
-The tenant lock makes the queue count exact. It also makes simultaneous uploads of the same file wait for each other. Independently of the lock, a partial unique index guarantees that a tenant has only one active document per hash (FR-33). If the insert meets that index, the API reads the existing document again and returns it.
+A partial unique index guarantees that a tenant has only one active document per hash, independently of the lock (FR-33).
+
+**Queue limit.** A document being processed keeps its place in the queue reserved. It can therefore always return after an interruption without exceeding 100 waiting documents. Re-indexing also uses only free places. The limit has no exceptions, and [data-model.md](data-model.md#why-the-queue-limit-always-holds) shows why.
 
 ### Processing
 
@@ -104,35 +118,63 @@ stateDiagram-v2
     processing --> failed: permanent error or limit exceeded
     processing --> queued: interrupted, 1st or 2nd time
     processing --> failed: interrupted, 3rd time
-    ready --> queued: operator re-indexes
+    ready --> queued: re-indexing in a maintenance window
 ```
 
 Deletion is not a status. It is a separate marker that can be set in any state and cannot be undone.
 
-The worker has two processing slots and checks for work every 2 seconds. For each document it does the following:
+The supervisor has two processing slots and checks for work every 2 seconds. For each document:
 
-1. **Take a lease.** In one short transaction, the worker takes the oldest queued document, sets it to `processing`, and records a random lease token that expires in 60 seconds. This transaction holds a global advisory lock and first counts the active leases, so the limit of 2 applies to the whole deployment, even if a second worker is started by mistake.
-2. **Keep the lease.** A heartbeat extends it every 15 seconds. If the heartbeat finds that the lease was lost or the document was deleted, the work is cancelled.
-3. **Extract text.** A subprocess reads the file and returns text with page or line numbers. It reports corrupted, password-protected, over-long and text-free files, and lists PDF pages without text. NUL characters are removed because PostgreSQL text cannot store them.
-4. **Split into chunks.** Chunks are at most 400 tokens, counted with the embedding model's own tokenizer, and overlap by about 50 tokens. Splits prefer paragraph and sentence ends. The limit leaves room below the model's 512-token maximum, so no text is silently cut. Each chunk records its pages or lines.
-5. **Embed** in batches of 32, checking the deadline and the lease between batches.
-6. **Publish.** One transaction writes all chunks and sets the status to `ready`, but only if the lease token still matches and the document is not deleted. Otherwise it rolls back.
+1. **Take a lease.** The oldest queued document becomes `processing`, with a random lease token that expires in 60 seconds. At most 2 leases exist in the whole deployment, even if a second worker is started by mistake.
+2. **Keep the lease.** A heartbeat extends it every 15 seconds. If the lease is lost or the document was deleted, the supervisor kills the subprocess. It also does so if it could not extend the lease for 50 seconds, so work stops before the lease expires.
+3. **Run the pipeline.** A new subprocess does three stages and reports progress after each page and each batch:
+   - **Extract** text with page or line numbers. Corrupted, password-protected, over-long and text-free files are reported, and so are PDF pages without text. NUL characters are removed because PostgreSQL text cannot store them.
+   - **Split** into chunks of at most 400 tokens, counted with the embedding model's own tokenizer, with an overlap of about 50 tokens. Splits prefer paragraph and sentence ends. This stays below the model's 512-token maximum, so no text is silently cut.
+   - **Embed** in batches of at most 32 chunks, and write the result to a temporary file.
+4. **Check the result.** The supervisor treats the file as untrusted, because the subprocess handled an untrusted document. It checks sizes, locations, and that every vector has 384 finite numbers.
+5. **Publish.** One transaction writes all chunks and sets the status to `ready`, but only if the lease is still valid and the document is not deleted. Otherwise it rolls back.
 
-Chunks become visible only in step 6. A failed or interrupted document therefore never leaves partial chunks behind (FR-12, FR-31).
+Chunks become visible only in step 5. A failed or interrupted document therefore never leaves partial chunks behind (FR-12, FR-31).
 
-### Enforcing limits
+### Limits for the whole pipeline
 
-| Limit (FR-34) | How it is enforced |
-| --- | --- |
-| 10 minutes per document | Deadline set when the lease is taken. The extraction subprocess is killed, and later steps stop between batches |
-| 1 GB memory | The worker measures the subprocess several times a second and kills it above the limit. A container limit is the backstop. Splitting and embedding hold only the text and vectors of one document, whose size is bounded by the text limit |
-| 20 million characters | Counted during extraction, which stops at the limit |
-| 2 documents at once | Lease count, as described above |
-| 100 queued per tenant | Counted in the upload transaction |
-| 30 seconds per model call | Client timeout for Claude; a time check on each embedding batch |
-| 60 seconds per answer | One overall deadline around the whole request |
+A thread that hangs in native code cannot be stopped, but a process can. For this reason everything that parses files or runs the embedding model is in a subprocess, and the supervisor only waits with a timer.
 
-A subprocess is needed for two reasons: a thread cannot be killed safely, and PDFium does not support use from several threads. The subprocess starts with an empty environment and receives no credentials. This protects stability, but it is not a complete security sandbox. Containers also run as a non-root user with a read-only file system and a size-limited temporary directory.
+**Time**
+
+| Stage | Limit | When it is exceeded |
+| --- | --- | --- |
+| Receiving an upload | 120 seconds | 408 `upload_timeout`, nothing is stored |
+| Whole processing attempt, from lease to publication | 10 minutes | Subprocess killed; `time_limit_exceeded` |
+| Loading the embedding model | 60 seconds | Subprocess killed and started again |
+| One embedding batch | 30 seconds without a finished batch | Subprocess killed and started again |
+| Publishing transaction | Time left in the 10 minutes, at most 60 seconds | PostgreSQL ends it; the document fails with `time_limit_exceeded` if the 10 minutes are over |
+| One document query in the API | 10 seconds | PostgreSQL ends it; 503 `service_unavailable` |
+
+- The 10-minute timer uses a monotonic clock and starts when the lease is taken. Restarting the subprocess does not reset it.
+- An embedding failure or hang is tried at most 3 times in total, and then the document fails with `embedding_unavailable`.
+- As a second line of defence, the database does not extend a lease after 10 minutes, whatever the worker does.
+- If the supervisor itself stops responding for 30 seconds, a separate watchdog thread ends the process. Docker Compose restarts it, and the leases expire.
+- The subprocess is killed together with any processes it started, and it ends by itself if the supervisor dies.
+
+**Memory and disk**
+
+| What | Limit | How it is enforced |
+| --- | --- | --- |
+| Pipeline subprocess, including the embedding model | 1 GB | The kernel refuses more private memory (`RLIMIT_DATA`). In addition, the supervisor checks resident memory twice a second and kills the subprocess above 1 GB |
+| Output file of one document | 200 MB | `RLIMIT_FSIZE` |
+| Extracted text | 20 million characters | Counted during extraction, which stops at the limit |
+| Temporary directory | 512 MB | Size of the mounted file system |
+| Worker container | 3 GB | Container limit: two subprocesses, the temporary directory and the supervisor |
+| Uploads handled at once | 5 per API process | Others wait up to 10 seconds, then get 503 `service_unavailable` |
+
+- If the container limit is reached anyway, the kernel should end a subprocess and not the supervisor. Subprocesses are marked as the preferred victims (`oom_score_adj`).
+- The supervisor streams files and results in parts, so its own memory does not grow with the document.
+- A memory failure is not retried, because it would happen again. The document fails with `memory_limit_exceeded`.
+
+**To verify before relying on it:** the memory needed by the embedding model and its runtime inside the 1 GB limit has not been measured. The first ingestion task must measure it. If it does not fit, smaller batches come first. Raising the limit would need a change of FR-34.
+
+The subprocess starts with an empty environment and receives no credentials or database connection. This limits damage, but it is not a complete security sandbox. Containers also run as a non-root user with a read-only file system.
 
 ## 4. Deletion during processing
 
@@ -144,21 +186,23 @@ sequenceDiagram
     participant W as Worker
     W->>D: Take lease (processing)
     W->>W: Extract, split, embed
+    W->>D: BEGIN, insert chunks
     U->>A: DELETE /v1/documents/{id}
     A->>D: Set deleted_at, COMMIT
     A-->>U: 204, deletion is confirmed
-    W->>D: BEGIN, insert chunks
-    W->>D: Set ready if lease matches and not deleted
+    W->>D: Set ready if lease is valid and not deleted
     D-->>W: 0 rows updated
     W->>D: ROLLBACK
     Note over W,D: Nothing was published
-    W->>D: Cleanup: delete the row, cascade to file and chunks
+    W->>D: Cleanup after the lease ends: row, file and chunks
 ```
 
 - **Confirmation.** Setting `deleted_at` is the confirmation. Every read excludes marked documents, so the document disappears everywhere at once (FR-13).
-- **Race with publishing.** Both operations update the same document row, so PostgreSQL puts them in order. If deletion commits first, publishing updates no rows and rolls back. If publishing commits first, deletion marks a `ready` document. Inserting chunks takes only a key-share lock on that row, so a long insert does not delay deletion.
-- **Cleanup.** Every minute the worker deletes marked rows that have no active lease. Foreign keys remove the file and chunks in the same transaction. An interrupted cleanup rolls back and runs again (FR-37).
+- **Race with publishing.** Both operations update the same document row, so PostgreSQL puts them in order. Whichever commits first, the document is not searchable afterwards. Inserting chunks does not delay a deletion.
+- **Cleanup.** Every minute the worker deletes marked rows without a valid lease. Foreign keys remove the file and chunks in the same transaction. An interrupted cleanup rolls back and runs again (FR-37).
 - **New upload of the same file.** It gets a new document ID, and cleanup works by ID, so it is unaffected.
+
+All orderings of lease expiry, recovery, publishing, deletion and cleanup are listed in [data-model.md](data-model.md#concurrent-operations).
 
 PostgreSQL reclaims the disk space later, through vacuum. Database backups keep deleted data until they expire, so the backup retention period must be documented before real data is used.
 
@@ -166,32 +210,46 @@ PostgreSQL reclaims the disk space later, through vacuum. Database backups keep 
 
 ```mermaid
 flowchart TD
-    q["Question"] --> e["Embed locally"]
+    q["Question<br/>60-second deadline starts"] --> e["Embed in subprocess"]
     e --> s["Top 5 chunks:<br/>same tenant, ready, not deleted"]
     s --> t{"Any chunk above<br/>the threshold?"}
     t -->|No| ie["insufficient_evidence"]
-    t -->|Yes| g["Claude: question + numbered chunks"]
-    g --> o{"Reply readable?"}
-    o -->|"No, 1st time"| g
-    o -->|"No, again"| gf["502 generation_failed"]
+    t -->|Yes| c1{"Source check 1:<br/>all chunks ok?"}
+    c1 -->|Deleted| sc["409 sources_changed"]
+    c1 -->|Other tenant| se["500 + security event<br/>nothing sent or returned"]
+    c1 -->|Yes| g["Call Claude<br/>uses 1 of 3 calls"]
+    g --> o{"Usable reply?"}
+    o -->|"No, call and time left"| c1
+    o -->|"No, budget used up"| err["503 or 502,<br/>by the last failure"]
     o -->|Yes| m{"Model reports<br/>insufficient evidence?"}
     m -->|Yes| ie
-    m -->|No| v{"Citations valid?"}
-    v -->|"No, 1st time"| g
-    v -->|"No, again"| vf["502 answer_validation_failed"]
-    v -->|Yes| r{"All supplied chunks still<br/>available, same tenant?"}
-    r -->|Deleted| sc["409 sources_changed"]
-    r -->|Other tenant| se["500 + security event"]
-    r -->|Yes| a["answered, with citations"]
+    m -->|No| c2{"Source check 2:<br/>all chunks ok?"}
+    c2 -->|Deleted| sc
+    c2 -->|Other tenant| se
+    c2 -->|Yes| a["answered, with citations"]
 ```
 
-The one new attempt is shared: an unreadable reply followed by an invalid one ends in an error. If the model service is down or the deadline passes, the request ends in 503 `model_unavailable`.
+"Usable" means that the call succeeded, the reply follows the schema and its citations are valid.
 
 **Retrieval.** The question is embedded with the same model as the documents, using the query instruction that the model's authors recommend. PostgreSQL then compares it with every searchable chunk of the tenant by cosine similarity. This is an exact search with no approximate index, so it cannot lose results (see [D6](#d6-exact-vector-search)).
 
-**Threshold.** Scores from this model family usually fall between about 0.6 and 1, so a threshold that looks strict may reject nothing. It must be calibrated on the tuning questions, which are kept separate from the 60 evaluation questions. The service has no built-in default and refuses to start until a value is configured. Only chunks that reach the threshold are sent to the model.
+**Threshold.** Scores from this model family usually fall between about 0.6 and 1, so a threshold that looks strict may reject nothing. It must be calibrated on the tuning questions, which are kept separate from the 60 evaluation questions. Evaluation refuses to run while the threshold is marked as not calibrated. Only chunks that reach the threshold are sent to the model.
 
-**Generation.** One call asks Claude for JSON that follows a fixed schema:
+### Tenant checks around the model call
+
+| Check | When | What it prevents |
+| --- | --- | --- |
+| Query filter and RLS | During retrieval | Another tenant's chunks being found at all |
+| Source check 1 | Immediately before **every** call, including repeated ones | Sending another tenant's or deleted content to an external service |
+| Source check 2 | After the reply, before anything is returned | Returning an answer based on content that was deleted or never belonged to the tenant |
+
+Both checks cover every supplied chunk, not only cited ones. They use the database function `check_sources`, which reads the tenant from the transaction and returns only `ok`, `unavailable` or `foreign` for each chunk. If the first check finds a problem, no call is made. If the database cannot be reached for a check, the request fails with 503, and nothing is sent or returned.
+
+An `insufficient_evidence` reply skips the second check, because the standard message contains no document content.
+
+### Generation and validation
+
+One call asks Claude for JSON that follows a fixed schema:
 
 ```json
 {
@@ -203,13 +261,34 @@ The one new attempt is shared: an unreadable reply followed by an invalid one en
 }
 ```
 
-`source_ids` are the numbers 1 to 5 given to the chunks in this request. The model never sees or writes document names, pages or database IDs. The API builds the `[1]` markers from `source_ids` and loads names, locations and quoted text from the database (FR-22).
+`source_ids` are the numbers 1 to 5 given to the chunks in this request. The model never sees or writes document names, pages or database IDs. The API builds the `[1]` markers from `source_ids` and takes names, locations and quoted text from the database (FR-22).
 
-**Validation.** The schema guarantees the shape, not the truth, of a reply. The API checks that there is at least one statement, that every statement has at least one source, and that every source number was supplied. Requiring a source for every statement is slightly stricter than FR-26 and enforces FR-20 directly. Information that the documents lack goes into `missing_information`, which needs no source (FR-27).
-
-**Final source check.** The last query looks up every supplied chunk again, as FR-38 requires. No database connection or transaction is held during the model call, so this check sees current data.
+The schema guarantees the shape, not the truth, of a reply. The API checks that there is at least one statement, that every statement has at least one source, and that every source number was supplied. Requiring a source for every statement is slightly stricter than FR-26 and enforces FR-20 directly. Information that the documents lack goes into `missing_information`, which needs no source (FR-27).
 
 **Prompt injection.** Rules are in the system prompt. Chunks and the question are passed as JSON-encoded data in the user message. The model has no tools, so injected text cannot trigger actions or reach other data. It could still influence the wording of an answer, which is why TS-1 tests it.
+
+### One deadline and one call budget
+
+Each answer request has one deadline and one budget, created when the request arrives and passed to every step.
+
+| Rule | Value |
+| --- | --- |
+| Deadline for the whole request | 60 seconds, including database, embedding, calls and waiting between them |
+| Calls to the Claude API | At most 3 in total, for any reason |
+| New attempts because a reply was unreadable or had invalid citations | At most 1 of those 3 calls |
+| Timeout of one call | 30 seconds, or the time left minus 2 seconds if that is shorter |
+| Last moment to start a call | When at least 5 seconds are left |
+| Query embedding | At most 2 attempts of 5 seconds. A hanging subprocess is killed and restarted |
+
+- **Retries cannot multiply.** The SDK's own retries are switched off (`max_retries=0`), and no other layer retries. The `answers` module is the only place that decides to call again.
+- **Reasons to call again:** connection error, timeout, 408, 409, 429 and 5xx. If the service sends `x-should-retry` or `retry-after`, they are followed. If the requested wait does not fit in the deadline, the request ends at once.
+- **Waiting** starts at about 0.5 seconds and doubles, with a random part.
+- **No new call** is made for other 4xx errors, which are configuration faults, or if the model refuses the request, because the same input would probably be refused again.
+- **The final error** follows the last failure: `model_unavailable` (503) for a failed call or a passed deadline, `generation_failed` (502) for an unreadable or refused reply, and `answer_validation_failed` (502) for invalid citations.
+
+For example, if the first call times out and the second returns invalid citations, one call is left. If that one also times out, the request ends with `model_unavailable` after 3 calls.
+
+The budget limits cost as well as time. A call that timed out on our side may still be charged.
 
 ## 6. Background tasks
 
@@ -223,19 +302,14 @@ Recovery and cleanup run separately from the processing slots, so long documents
 
 ## 7. Errors and recovery
 
-### Retries
-
-| Failure | Handling |
+| Failure during processing | Handling |
 | --- | --- |
-| Claude timeout, connection error, 429 or 5xx | At most 3 attempts with increasing delays (the SDK's retries, set to 2), within 60 seconds in total |
-| Claude rejects the request (other 4xx) | No retry; logged as a configuration error; 503 `model_unavailable` |
-| Reply refused, cut off or not matching the schema | One new attempt, then 502 `generation_failed` |
-| Embedding error in the worker | At most 3 attempts, then the document fails with `embedding_unavailable` |
 | Invalid, unreadable or over-limit file | No retry; the document fails with a specific code |
+| Embedding error or hang | At most 3 attempts within the same 10 minutes, then `embedding_unavailable` |
+| Short database fault while publishing | Publishing is tried again while the lease is valid |
+| Any other fault of the subprocess | The document fails with `internal_error` |
 
-Only the SDK retries connection problems. No second retry loop is added around it, because the attempts would multiply.
-
-### Recovery after failures
+Failures of the answer model are covered in [section 5](#one-deadline-and-one-call-budget).
 
 | Event | Result |
 | --- | --- |
@@ -244,19 +318,20 @@ Only the SDK retries connection problems. No second retry loop is added around i
 | API stops during an answer | The client gets a connection error. Nothing was stored, so there is nothing to clean up |
 | Worker is stopped normally | It returns its documents to the queue at once. This counts as an interruption |
 | Worker crashes | Leases expire within 60 seconds, then recovery returns the documents to the queue |
-| Worker is frozen and wakes up later | Its lease token no longer matches, so it cannot publish |
-| PostgreSQL is unavailable | The API returns 503 `service_unavailable`. The worker drops its current work and reconnects; its leases expire |
+| Worker is frozen and wakes up later | Its lease is no longer valid, so it cannot publish |
+| PostgreSQL is unavailable | The API returns 503 `service_unavailable`. The worker stops its current work and reconnects; its leases expire |
 | PostgreSQL restarts | Committed data is kept, and uploads are confirmed only after commit (NFR-4) |
 
 An interrupted document starts again from the beginning. The 10-minute limit applies to each attempt, and the limit of 3 interruptions bounds the total.
 
 ## 8. Security and privacy
 
-- **Tenant isolation.** The tenant comes only from the token. Every data function requires a tenant context and filters by it in SQL. Composite foreign keys stop a chunk or file from being linked to another tenant's document. Details are in [data-model.md](data-model.md#tenant-isolation).
+- **Tenant isolation.** Four layers: the tenant comes only from the token, every query filters by it, PostgreSQL Row-Level Security hides other tenants' rows, and composite foreign keys prevent mixed records. Roles, policies, pooling rules and tests are in [data-model.md](data-model.md#tenant-isolation).
+- **Least privilege.** The API, worker and operator script each have their own database role. None can bypass Row-Level Security.
 - **External services (NFR-8).** The Claude API is the only one. It receives the question and up to 5 chunks per answer. Searching and indexing send nothing outside the deployment.
 - **Data sent to Claude.** Anthropic states that it [deletes API inputs and outputs within 30 days](https://privacy.claude.com/en/articles/7996866-how-long-do-you-store-my-organization-s-data), with exceptions. Only synthetic documents may be used until both contributors have reviewed the current terms and approved other data.
-- **Logs (NFR-7, NFR-9).** Logs are structured JSON with request ID, tenant ID, outcome, duration, document status changes and model token counts. Request bodies, SQL parameters and model messages are never logged. File names are not logged either, because they can be confidential.
-- **Secrets.** The database password and Claude API key come from the environment. The extraction subprocess does not inherit them.
+- **Logs (NFR-7, NFR-9).** Logs are structured JSON with request ID, tenant ID, outcome, duration, document status changes, and the model, number of calls and token counts of each answer. Request bodies, SQL parameters, file names and model messages are never logged. The SDK's debug logging stays off, because it prints request bodies.
+- **Secrets.** The Claude API key and one database password per role come from the environment. Each service receives only its own. Subprocesses receive none.
 - **Transport.** Docker Compose publishes ports on `127.0.0.1` only. Any other deployment must put the API behind a proxy with TLS.
 
 ## 9. Decisions
@@ -265,31 +340,58 @@ Each decision can be changed later. The last line says what would justify it.
 
 ### D1. Embedding model
 
-**Decision:** run `BAAI/bge-small-en-v1.5` locally, on the CPU, inside the API and worker processes.
+**Decision:** run `BAAI/bge-small-en-v1.5` locally, on the CPU, in subprocesses of the API and worker.
 
 - It is an English model, which matches the MVP's language scope. It has 384 dimensions, a 512-token limit and an MIT licence.
 - Whole documents stay inside the deployment, and indexing has no cost per document or external rate limit.
 - **Alternatives:** a hosted embedding API may give better retrieval, but it would receive every document in full and add a second external dependency. A larger local model would be slower on a CPU.
-- **Trade-off:** large files take CPU time. A TXT file near 20 MB will probably exceed the 10-minute limit, as the requirements already note.
-- **Revisit if** Recall@5, hit rate or MRR misses its target after the chunk size has been tuned. Changing the model means re-indexing.
+- **Trade-off:** large files take CPU time, and loading the model for each document adds a short delay. A TXT file near 20 MB will probably exceed the 10-minute limit, as the requirements already note.
+- **Revisit if** Recall@5, hit rate or MRR misses its target after the chunk size has been tuned, or the model does not fit the memory limit. Changing the model means re-indexing.
 
 ### D2. Answer model
 
-**Decision:** use Claude Opus 5.5 (`claude-opus-5-5`) with effort `low` and structured output.
+**Decision:** start with Claude Opus 5.5 at effort `low` with structured output, and choose the final model by comparing three models on the same evaluation dataset.
 
-- The hardest requirements are judgement tasks: abstaining correctly, handling contradictions and resisting injected instructions. Starting with a strong model shows whether the rest of the pipeline works. A cheaper model can then be compared on the same evaluation.
-- Structured output makes the reply format reliable. The Claude API also has a built-in citations feature, but the two cannot be combined. The schema was chosen because it returns the outcome, the sources and the missing information as separate fields that the API can check.
-- **Cost:** list prices are $4 per million input tokens and $20 per million output tokens (checked November 2026). Assuming 4,000 input and 1,000 output tokens, an answer costs about $0.04. This is an estimate, not a measurement.
-- **Alternatives:** Claude Sonnet 5.5 costs half as much. A locally hosted language model would keep all data inside, but needs a GPU and more operational work.
+The candidates were checked against Anthropic's [models](https://platform.claude.com/docs/en/about-claude/models/overview), [pricing](https://platform.claude.com/docs/en/about-claude/pricing), [deprecation](https://platform.claude.com/docs/en/about-claude/model-deprecations) and [structured outputs](https://platform.claude.com/docs/en/build-with-claude/structured-outputs) pages on 13 December 2026. All three are active and support structured outputs. No test call has been made yet.
+
+| Model | Model ID | Input / output per million tokens | Retirement not before | Estimated cost per answer |
+| --- | --- | --- | --- | --- |
+| Claude Opus 5.5 | `claude-opus-5-5` | $4 / $20 | 22 September 2027 | $0.036 |
+| Claude Sonnet 5.5 | `claude-sonnet-5-5` | $2 / $10 | 28 September 2027 | $0.018 |
+| Claude Haiku 5.5 | `claude-haiku-5-5` | $0.10 / $0.50 (prompts up to 100,000 tokens) | 7 October 2027 | $0.0009 |
+
+The estimates assume one call with 4,000 input and 1,000 output tokens. They are not measurements, and repeated calls cost extra.
+
+- **Why start with Opus 5.5:** the hardest requirements are judgement tasks, such as abstaining correctly, handling contradictions and resisting injected instructions. A strong model shows whether the rest of the pipeline works.
+- **Why structured output:** it makes the reply format reliable. The Claude API also has a built-in citations feature, but the two cannot be combined. The schema was chosen because it returns the outcome, sources and missing information as separate fields that the API can check.
+- **Alternative:** a locally hosted language model would keep all data inside, but needs a GPU and more operational work.
 - **Trade-off:** low effort is chosen for the 15-second target (NFR-2), which has not been measured.
-- **Revisit if** NFR-2 is missed or cost matters more. Choose by evaluation results. The model ID is a setting and is recorded in every evaluation report.
+
+**Configuration.** The model is a setting of the deployment (NFR-10), not a request parameter, so API clients cannot raise costs.
+
+| Setting | Initial value |
+| --- | --- |
+| `ANSWER_MODEL` | `claude-opus-5-5` |
+| `ANSWER_EFFORT` | `low` |
+| `ANSWER_MAX_TOKENS` | `16000` |
+
+The request uses only features that all three models share: structured output, effort and default thinking, with no sampling parameters. Switching models therefore needs no code change. At startup the API looks up the configured ID in Anthropic's Models API. An unknown ID, or a model without structured outputs, stops the start with a clear error. If the Models API cannot be reached or no key is set, the API starts with a warning. The lookup sends no tenant data.
+
+**Comparing models.** The evaluation script takes a list of models and efforts and runs each on the same dataset version.
+
+- Retrieval runs once per question, and every model receives exactly the same chunks, prompt and threshold. Differences then come only from the model.
+- Each model uses the same code as the API, including the checks, deadline and call budget.
+- The report records for each run the model requested and the model reported by the API, effort, prompt version, dataset version, commit, chunk IDs, number of calls, tokens, cost and duration.
+- Reviewers judge answers without seeing which model wrote them.
+- Prompts are tuned only on the tuning questions. With 60 evaluation questions, small differences do not show that one model is better.
+- The choice is the cheapest model that meets all quality targets and NFR-2. It is recorded here by pull request.
 
 ### D3. Authentication
 
 **Decision:** use random access tokens issued by the operator script and sent as `Authorization: Bearer`.
 
 - A token holds 256 random bits and is shown once. Only its SHA-256 hash is stored, which is sufficient for a random value of that length. Tokens expire after 90 days by default and can be revoked.
-- Each request looks up the token, user, role and tenant, so revocation and role changes take effect at once.
+- Each request looks up the token, user, role and tenant, so revocation and role changes take effect on the next request.
 - There are no passwords, so there is no login endpoint, password reset or password guessing. This also fits FR-1, where only the health check is public.
 - **Alternatives:** JWTs avoid a database lookup but are hard to revoke before they expire. Email and password login, or an external identity provider, adds work that an API without a web interface does not need.
 - **Trade-off:** tokens are long-lived and must be delivered to users safely.
@@ -297,7 +399,7 @@ Each decision can be changed later. The last line says what would justify it.
 
 ### D4. Task queue
 
-**Decision:** use the `documents` table as the queue, with `FOR UPDATE SKIP LOCKED` and expiring leases.
+**Decision:** use the `documents` table as the queue, with `SKIP LOCKED` and expiring leases.
 
 - Saving a document and queueing it are the same write, so neither can exist without the other.
 - **Alternatives:** Celery or RQ with Redis adds another stateful service and the problem of keeping it consistent with the database. FastAPI background tasks are lost on restart, which breaks NFR-4. A PostgreSQL job library would keep the job state in a second table beside the document status.
@@ -308,9 +410,9 @@ Each decision can be changed later. The last line says what would justify it.
 
 **Decision:** store original files in PostgreSQL, in a `bytea` column of a separate table.
 
-- Uploading and deleting are single transactions, so there are no orphaned files and no missing ones. The API and worker need no shared disk, user file names never become paths (NFR-6), and one backup covers everything.
+- Uploading and deleting are single transactions, so there are no orphaned files and no missing ones. Row-Level Security covers files too. The API and worker need no shared disk, user file names never become paths (NFR-6), and one backup covers everything.
 - **Alternatives:** a shared volume or S3-compatible storage is cheaper for large volumes, but needs extra steps to repair files and rows that no longer match after a crash.
-- **Trade-off:** the database and its backups grow with the files, and each file is loaded into memory when used. This is acceptable with files of at most 20 MB.
+- **Trade-off:** the database and its backups grow with the files. This is acceptable with files of at most 20 MB.
 - **Revisit if** stored files reach tens of gigabytes or the size limit rises. File access stays behind one module so that it can be moved.
 
 ### D6. Exact vector search
@@ -326,19 +428,65 @@ Each decision can be changed later. The last line says what would justify it.
 
 **Decision:** one document is one immutable file. There is no separate version entity.
 
-- Issue #2 mentions document, version and chunk entities. The approved requirements came later, moved version history to a future release, and rule out MVP work done only to prepare for it.
+- Issue #2 mentions document, version and chunk entities. The approved requirements moved version history to a future release and rule out MVP work done only to prepare for it.
 - [data-model.md](data-model.md#adding-versions-later) shows that versions can be added without redesigning chunks or search.
 
-## 10. Points to confirm in review
+### D8. Row-Level Security
 
-These are places where the design interprets or slightly extends the requirements.
+**Decision:** enable RLS on all tenant tables, in addition to the filter in every query.
+
+- A single forgotten filter would otherwise expose one customer's documents to another.
+- **Alternatives:** filters alone are simpler but have no safety net. A schema or database per tenant isolates more strongly, but complicates migrations, the queue and pooling.
+- **Trade-off:** every transaction must set its tenant, and a few operations across tenants need dedicated database functions. `COPY` cannot be used to load chunks.
+- **Revisit if** a customer requires physical separation.
+
+### D9. Processing in a subprocess
+
+**Decision:** run extraction, splitting and embedding of each document in its own subprocess.
+
+- It is the only way to stop hung native code and to limit memory per document.
+- **Alternatives:** threads cannot be stopped or limited. One long-lived embedding process for all documents would avoid loading the model repeatedly, but one document could then delay or break another.
+- **Trade-off:** the model is loaded for each document.
+- **Revisit if** loading takes a significant share of the time for typical documents.
+
+## 10. Requirements coverage
+
+"Verified by" names the acceptance criteria that test the component.
+
+| Component | Functional requirements | Non-functional requirements | Verified by |
+| --- | --- | --- | --- |
+| `auth` module: tokens, roles, tenant identity | FR-1, FR-2 | NFR-5 | AC-4, AC-5 |
+| Database roles, RLS, composite keys | FR-2, FR-3, FR-4 | NFR-5 | AC-5, AC-15 |
+| `documents` module: upload, list, download, delete | FR-4, FR-5, FR-6, FR-7, FR-8, FR-13, FR-23, FR-32, FR-33, FR-34, FR-35 | NFR-6 | AC-1, AC-2, AC-4, AC-6, AC-8, AC-13, AC-14 |
+| Worker supervisor: queue, leases, limits, publishing | FR-7, FR-8, FR-12, FR-30, FR-31, FR-34, FR-35, FR-36 | NFR-3, NFR-4 | AC-1, AC-8, AC-9, AC-10, AC-14 |
+| Pipeline subprocess: extract, split, embed | FR-9, FR-10, FR-11, FR-16, FR-34, FR-35 | NFR-3, NFR-6 | AC-1, AC-3, AC-14 |
+| Cleanup task | FR-13, FR-37 | | AC-8 |
+| `retrieval` module and exact search | FR-3, FR-12, FR-14, FR-15, FR-16 | NFR-1 | AC-1, AC-5, AC-9, AC-11, AC-12 |
+| `answers` module: prompt, schema, validation | FR-17, FR-18, FR-19, FR-20, FR-21, FR-22, FR-24, FR-25, FR-26, FR-27, FR-28, FR-39 | NFR-2 | AC-6, AC-7, AC-11, AC-12, AC-16, AC-17, AC-18 |
+| Source checks before and after the model call | FR-3, FR-38 | NFR-8 | AC-5, AC-15 |
+| Deadline and call budget | FR-26, FR-30, FR-34, FR-39 | NFR-2 | AC-7, AC-9, AC-14 |
+| Error format and logging | FR-29 | NFR-7, NFR-9 | AC-9, AC-12 |
+| Settings and model interfaces | FR-16 | NFR-10, NFR-11 | AC-12 |
+| `evaluation` module: dataset, comparison, report | FR-20, FR-27, FR-28 | NFR-1, NFR-2, NFR-3, NFR-10 | AC-11, AC-12, AC-16, AC-17, AC-18 |
+| Docker Compose, migrations, README | | NFR-4, NFR-5, NFR-8, NFR-12 | AC-10, AC-12 |
+
+## 11. Points to confirm in review
+
+These are places where the design interprets or slightly extends the requirements, or where the sources disagree.
 
 | Topic | Interpretation |
 | --- | --- |
-| API documentation and FR-1 | The interactive documentation page cannot send a token when a browser opens it. It is therefore off by default and enabled by a setting for local development. It shows no tenant data |
-| File size | 20 MB means 20,000,000 bytes. A TXT file within the limit then always fits the limit of 20 million characters |
+| Versions and issue #3 | Issue #3 names no versions and no pgvector. The baseline in section 2 is a proposal and should be added to the issue |
+| Queue limit (FR-34) and recovery (FR-31) | Taken together, they conflict if a document returns to a full queue. Reserving its place solves this, but uploads may be refused when 98 documents wait and 2 are being processed |
+| Retries (FR-30) and new attempt (FR-26) | Read separately, they allow up to 6 calls. The design allows 3 in total |
+| Tenant filter (FR-3) and source check (FR-38) | FR-38 needs to recognize another tenant's chunk, which a tenant filter hides. The function `check_sources` is the only place where this is possible |
+| Status `ready` (FR-8) and re-indexing (FR-16) | Documents indexed with an old model are `ready` but not searchable. Re-indexing therefore happens while the API is stopped |
+| Version entity | Issue #2 names it, the requirements exclude it (see D7) |
 | Processing time | The 10-minute limit applies to each attempt, not to all attempts together |
-| Final source check and FR-3 | This one query looks up chunks by ID without a tenant filter, because FR-38 must tell a deleted chunk from one of another tenant. It returns only yes/no values and no content |
+| Memory limit | The 1 GB covers extraction, splitting and the embedding model. Whether the model fits is not yet measured |
+| File size | 20 MB means 20,000,000 bytes. A TXT file within the limit then always fits the limit of 20 million characters |
 | Uncited statements | A statement without a source fails validation (stricter than FR-26, in line with FR-20) |
-| Extra error | 503 `service_unavailable` is added for database failures, which the requirements do not list |
+| Extra errors | 408 `upload_timeout` and 503 `service_unavailable` are not in the requirements |
+| API documentation and FR-1 | The interactive documentation page cannot send a token when a browser opens it. It is off by default and enabled by a setting for local development. It shows no tenant data |
+| Open questions in the requirements | Section 11 of the requirements still lists the models and authentication as open. Update it when this design is approved |
 | Miro board | The [architecture board](https://miro.com/app/board/uXjVED5vou8=/) was not accessible while this was written. Issue #2 asks for it to be reviewed, so differences must be checked |

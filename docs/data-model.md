@@ -1,9 +1,9 @@
 # MVP Data Model
 
-**Status:** Proposed, pending review by both contributors.
+**Status:** Revised after architecture review, pending approval by both contributors.
 **Tracking issue:** [#2 Design initial architecture and data model](https://github.com/prokhorzsk/Enterprise-Knowledge-Platform/issues/2)
 
-This document defines the PostgreSQL schema and the queries that the [architecture](architecture.md) depends on. FR and NFR numbers refer to the [requirements](requirements.md). The SQL is the design reference; issue #3 and later work turn it into Alembic migrations.
+This document defines the PostgreSQL schema, the database roles and the queries that the [architecture](architecture.md) depends on. FR, NFR and AC numbers refer to the [requirements](requirements.md). The SQL is the design reference; issue #3 and later work turn it into Alembic migrations.
 
 ## Entities
 
@@ -30,6 +30,7 @@ erDiagram
     access_tokens {
         uuid id PK
         uuid user_id FK
+        uuid tenant_id FK
         bytea token_hash UK
         timestamptz expires_at
         timestamptz revoked_at
@@ -71,10 +72,48 @@ erDiagram
 
 Questions, answers and search queries are not stored (FR-18).
 
-## Schema
+## Database roles
+
+Each process connects with its own PostgreSQL role and password. No application role is a superuser, owns a table or can bypass Row-Level Security (RLS).
+
+| Role | Used by | Can do |
+| --- | --- | --- |
+| `ekp_owner` | Migration job only, never a running service | Owns tables and functions |
+| `ekp_api` | API | Reads documents, files and chunks of one tenant. Adds documents and files, and marks documents as deleted |
+| `ekp_worker` | Worker | Reads documents and files of one tenant, updates processing fields and adds chunks |
+| `ekp_operator` | Operator script | Manages tenants, users and tokens. Starts re-indexing. Cannot read documents, files or chunks |
+
+The operator role cannot read content directly, but it can issue a token for any tenant's user. The operator therefore remains a trusted person.
 
 ```sql
+-- Run once by the database superuser. Passwords are set from the environment.
+CREATE ROLE ekp_owner    LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOBYPASSRLS;
+CREATE ROLE ekp_api      LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOBYPASSRLS;
+CREATE ROLE ekp_worker   LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOBYPASSRLS;
+CREATE ROLE ekp_operator LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOBYPASSRLS;
+
 CREATE EXTENSION IF NOT EXISTS vector;
+REVOKE CREATE ON SCHEMA public FROM PUBLIC;
+GRANT USAGE ON SCHEMA public TO ekp_api, ekp_worker, ekp_operator;
+GRANT USAGE, CREATE ON SCHEMA public TO ekp_owner;
+
+-- Limits that apply even if the application has a fault.
+ALTER ROLE ekp_api    SET statement_timeout = '10s';
+ALTER ROLE ekp_api    SET lock_timeout = '5s';
+ALTER ROLE ekp_api    SET idle_in_transaction_session_timeout = '15s';
+ALTER ROLE ekp_worker SET lock_timeout = '5s';
+ALTER ROLE ekp_worker SET idle_in_transaction_session_timeout = '15s';
+```
+
+The worker role also gets `transaction_timeout = '60s'`, a setting that exists from PostgreSQL 17. It ends a publishing transaction even if the worker is frozen.
+
+## Schema
+
+All statements from here on are run by `ekp_owner`.
+
+```sql
+-- New functions must not be callable by everyone.
+ALTER DEFAULT PRIVILEGES REVOKE EXECUTE ON FUNCTIONS FROM PUBLIC;
 
 CREATE TABLE tenants (
     id         uuid PRIMARY KEY DEFAULT gen_random_uuid(),
@@ -95,11 +134,13 @@ CREATE TABLE users (
 
 CREATE TABLE access_tokens (
     id         uuid PRIMARY KEY DEFAULT gen_random_uuid(),
-    user_id    uuid NOT NULL REFERENCES users (id),
+    user_id    uuid NOT NULL,
+    tenant_id  uuid NOT NULL,
     token_hash bytea NOT NULL UNIQUE CHECK (octet_length(token_hash) = 32),
     created_at timestamptz NOT NULL DEFAULT now(),
     expires_at timestamptz NOT NULL,
-    revoked_at timestamptz
+    revoked_at timestamptz,
+    FOREIGN KEY (user_id, tenant_id) REFERENCES users (id, tenant_id)
 );
 
 CREATE TABLE documents (
@@ -128,7 +169,7 @@ CREATE TABLE documents (
     CHECK ((status = 'processing') = (lease_token IS NOT NULL)),
     CHECK ((lease_token IS NULL) = (lease_expires_at IS NULL)),
     CHECK ((status = 'failed') = (failure_code IS NOT NULL)),
-    CHECK (status <> 'ready' OR embedding_model IS NOT NULL)
+    CHECK ((status = 'ready') = (embedding_model IS NOT NULL))
 );
 
 CREATE TABLE document_files (
@@ -178,10 +219,13 @@ CREATE INDEX documents_list_idx
     ON documents (tenant_id, created_at DESC, id DESC)
     WHERE deleted_at IS NULL;
 
--- Queue, lease recovery and cleanup. Each covers only a few rows.
+-- Queue order, queue limit, lease recovery and cleanup.
 CREATE INDEX documents_queue_idx
     ON documents (created_at)
     WHERE status = 'queued' AND deleted_at IS NULL;
+CREATE INDEX documents_unfinished_idx
+    ON documents (tenant_id)
+    WHERE status IN ('queued', 'processing') AND deleted_at IS NULL;
 CREATE INDEX documents_lease_idx
     ON documents (lease_expires_at)
     WHERE status = 'processing';
@@ -199,45 +243,304 @@ CREATE INDEX chunks_tenant_idx ON chunks (tenant_id);
 - **Vector storage.** `PLAIN` keeps vectors inside the main table rows, as pgvector recommends for scan speed. Long chunk text is moved out of the row instead.
 - **File storage.** `EXTERNAL` skips compression, because PDF files are already compressed.
 - **Vector size.** `vector(384)` matches the chosen embedding model. A model with another size needs a migration.
-- **Limits in constraints.** The size limit is repeated in the schema as a safeguard. Raising it needs a migration as well as a setting.
+- **Limits in constraints.** The file size limit is repeated in the schema as a safeguard. Raising it needs a migration as well as a setting.
 - **Failure codes** are listed in [api.md](api.md#document-failure-codes). They have no `CHECK`, so adding a code needs no migration.
 
 ## Tenant isolation
 
-Isolation has three layers:
+Four layers protect tenant data. Each one still works if the one before it fails.
 
 1. **Identity.** The tenant ID comes from the access token lookup, never from the request (FR-2).
-2. **Queries.** Every function that reads or changes tenant data requires a tenant context and puts `tenant_id` in the SQL condition (FR-3). Tests with two tenants cover every endpoint (AC-5).
-3. **Constraints.** `tenant_id` is repeated in `documents`, `document_files` and `chunks`. Composite foreign keys make it impossible to attach a file or chunk to another tenant's document, or to record an uploader from another tenant.
+2. **Query filter.** Every query on tenant data has an explicit `tenant_id` condition (FR-3).
+3. **Row-Level Security.** PostgreSQL itself hides rows of other tenants, even if a query forgets the filter.
+4. **Constraints.** Composite foreign keys make it impossible to attach a file or chunk to another tenant's document, or to record an uploader from another tenant.
 
-There are two exceptions. The worker's queue, recovery and cleanup queries cover all tenants, but return nothing to users; once a document is taken, its own `tenant_id` is used for all further work. The [final source check](#final-source-check) is the other.
+RLS protects against programming mistakes. It does not stop an attacker who can run arbitrary SQL as `ekp_api`, because such an attacker could also change the tenant setting. Parameterized queries remain essential.
 
-**Row-level security** was considered and left out of the MVP. It would catch a forgotten filter, but it needs separate database roles and a tenant setting on every transaction. It should be reconsidered as part of security hardening, before real customer data is stored.
+### Tenant context
+
+Every transaction on tenant data begins by naming its tenant:
+
+```sql
+SELECT set_config('app.tenant_id', :tenant_id, true);
+```
+
+The last argument, `true`, limits the setting to the current transaction. Policies read it through this function:
+
+```sql
+CREATE FUNCTION current_tenant_id() RETURNS uuid
+LANGUAGE sql STABLE
+AS $$ SELECT nullif(current_setting('app.tenant_id', true), '')::uuid $$;
+```
+
+Without a tenant, the function returns NULL, so reads find nothing and writes are rejected. `nullif` is needed because PostgreSQL may report the setting as an empty string, not NULL, after the transaction in which it was set.
+
+### Policies and privileges
+
+```sql
+ALTER TABLE tenants        ENABLE ROW LEVEL SECURITY;
+ALTER TABLE users          ENABLE ROW LEVEL SECURITY;
+ALTER TABLE access_tokens  ENABLE ROW LEVEL SECURITY;
+ALTER TABLE documents      ENABLE ROW LEVEL SECURITY;
+ALTER TABLE document_files ENABLE ROW LEVEL SECURITY;
+ALTER TABLE chunks         ENABLE ROW LEVEL SECURITY;
+
+CREATE POLICY tenant_rows ON documents TO ekp_api, ekp_worker
+    USING (tenant_id = (SELECT current_tenant_id()))
+    WITH CHECK (tenant_id = (SELECT current_tenant_id()));
+CREATE POLICY tenant_rows ON document_files TO ekp_api, ekp_worker
+    USING (tenant_id = (SELECT current_tenant_id()))
+    WITH CHECK (tenant_id = (SELECT current_tenant_id()));
+CREATE POLICY tenant_rows ON chunks TO ekp_api, ekp_worker
+    USING (tenant_id = (SELECT current_tenant_id()))
+    WITH CHECK (tenant_id = (SELECT current_tenant_id()));
+
+CREATE POLICY operator_rows ON tenants       TO ekp_operator USING (true) WITH CHECK (true);
+CREATE POLICY operator_rows ON users         TO ekp_operator USING (true) WITH CHECK (true);
+CREATE POLICY operator_rows ON access_tokens TO ekp_operator USING (true) WITH CHECK (true);
+
+GRANT EXECUTE ON FUNCTION current_tenant_id() TO ekp_api, ekp_worker;
+
+GRANT SELECT, INSERT ON documents, document_files TO ekp_api;
+GRANT UPDATE (deleted_at) ON documents TO ekp_api;
+GRANT SELECT ON chunks TO ekp_api;
+
+GRANT SELECT ON documents, document_files TO ekp_worker;
+GRANT UPDATE (status, failure_code, pages_without_text, embedding_model, interruptions,
+              lease_token, lease_expires_at, finished_at) ON documents TO ekp_worker;
+GRANT INSERT ON chunks TO ekp_worker;
+
+GRANT SELECT, INSERT, UPDATE ON tenants, users, access_tokens TO ekp_operator;
+```
+
+A table with RLS and no matching policy shows no rows. The API role also has no privileges on `tenants`, `users` or `access_tokens`, so it cannot list tokens or users at all.
+
+RLS does not apply to the table owner. This is intended: the functions below run with the owner's rights, and only the migration job can log in as the owner.
+
+### Functions that work across tenants
+
+A few operations must see more than one tenant. Each is a fixed function with the owner's rights (`SECURITY DEFINER`), and only the named role may call it. None returns file content, chunk text or document names.
+
+| Function | Caller | Why it crosses tenants |
+| --- | --- | --- |
+| `authenticate` | API | The tenant is not known until the token is checked |
+| `check_sources` | API | Must tell a deleted chunk from another tenant's chunk (FR-38) |
+| `index_status` | API, operator | Counts documents indexed with another embedding model |
+| `claim_document` | Worker | The queue is shared by all tenants |
+| `recover_expired_leases` | Worker | Recovers work of all tenants |
+| `purge_deleted_documents` | Worker | Cleans up after all tenants |
+| `requeue_outdated_documents` | Operator | Re-indexes all tenants |
+
+After `claim_document` returns a document, the worker sets that document's tenant as its context and is bound by RLS like the API.
+
+```sql
+CREATE FUNCTION authenticate(p_token_hash bytea)
+RETURNS TABLE (user_id uuid, tenant_id uuid, role text)
+LANGUAGE sql STABLE SECURITY DEFINER SET search_path = public, pg_temp
+AS $$
+    SELECT u.id, u.tenant_id, u.role
+    FROM access_tokens t
+    JOIN users u ON u.id = t.user_id
+    WHERE t.token_hash = p_token_hash
+      AND t.revoked_at IS NULL
+      AND t.expires_at > now()
+      AND u.disabled_at IS NULL
+$$;
+
+-- Returns one row per requested chunk: 'ok', 'unavailable' or 'foreign'.
+CREATE FUNCTION check_sources(p_chunk_ids uuid[])
+RETURNS TABLE (chunk_id uuid, result text)
+LANGUAGE plpgsql VOLATILE SECURITY DEFINER SET search_path = public, pg_temp
+AS $$
+BEGIN
+    IF current_tenant_id() IS NULL THEN
+        RAISE EXCEPTION 'tenant context is not set';
+    END IF;
+    RETURN QUERY
+        SELECT s.id,
+               CASE
+                   WHEN c.tenant_id <> current_tenant_id() THEN 'foreign'
+                   WHEN d.status = 'ready' AND d.deleted_at IS NULL THEN 'ok'
+                   ELSE 'unavailable'
+               END
+        FROM unnest(p_chunk_ids) AS s (id)
+        LEFT JOIN chunks c ON c.id = s.id
+        LEFT JOIN documents d ON d.id = c.document_id;
+END
+$$;
+
+CREATE FUNCTION index_status(p_model text)
+RETURNS TABLE (outdated bigint, unfinished bigint)
+LANGUAGE sql STABLE SECURITY DEFINER SET search_path = public, pg_temp
+AS $$
+    SELECT count(*) FILTER (WHERE d.status = 'ready' AND d.embedding_model <> p_model),
+           count(*) FILTER (WHERE d.status IN ('queued', 'processing'))
+    FROM documents d
+    WHERE d.deleted_at IS NULL
+$$;
+
+-- Takes the oldest queued document, unless p_max_active documents are being processed.
+CREATE FUNCTION claim_document(p_max_active integer)
+RETURNS TABLE (document_id uuid, tenant_id uuid, format text, lease_token uuid)
+LANGUAGE plpgsql VOLATILE SECURITY DEFINER SET search_path = public, pg_temp
+AS $$
+BEGIN
+    PERFORM pg_advisory_xact_lock(2, 0);
+    IF (SELECT count(*) FROM documents d
+        WHERE d.status = 'processing'
+          AND d.lease_expires_at > clock_timestamp()) >= p_max_active THEN
+        RETURN;
+    END IF;
+    RETURN QUERY
+        UPDATE documents d
+        SET status = 'processing',
+            lease_token = gen_random_uuid(),
+            lease_expires_at = clock_timestamp() + interval '60 seconds',
+            processing_started_at = clock_timestamp()
+        WHERE d.id = (
+            SELECT q.id FROM documents q
+            WHERE q.status = 'queued' AND q.deleted_at IS NULL
+            ORDER BY q.created_at
+            LIMIT 1
+            FOR NO KEY UPDATE SKIP LOCKED
+        )
+        RETURNING d.id, d.tenant_id, d.format, d.lease_token;
+END
+$$;
+
+CREATE FUNCTION recover_expired_leases()
+RETURNS TABLE (document_id uuid, tenant_id uuid, new_status text)
+LANGUAGE sql VOLATILE SECURITY DEFINER SET search_path = public, pg_temp
+AS $$
+    UPDATE documents d
+    SET interruptions = d.interruptions + 1,
+        status = CASE WHEN d.interruptions + 1 >= 3 THEN 'failed' ELSE 'queued' END,
+        failure_code = CASE WHEN d.interruptions + 1 >= 3 THEN 'processing_interrupted' END,
+        finished_at = CASE WHEN d.interruptions + 1 >= 3 THEN clock_timestamp() END,
+        lease_token = NULL,
+        lease_expires_at = NULL
+    WHERE d.id IN (
+        SELECT e.id FROM documents e
+        WHERE e.status = 'processing'
+          AND e.lease_expires_at <= clock_timestamp()
+          AND e.deleted_at IS NULL
+        FOR NO KEY UPDATE SKIP LOCKED
+    )
+    RETURNING d.id, d.tenant_id, d.status
+$$;
+
+-- Removes marked documents. Files and chunks go with them by cascade.
+CREATE FUNCTION purge_deleted_documents(p_limit integer)
+RETURNS bigint
+LANGUAGE sql VOLATILE SECURITY DEFINER SET search_path = public, pg_temp
+AS $$
+    WITH removed AS (
+        DELETE FROM documents d
+        WHERE d.id IN (
+            SELECT e.id FROM documents e
+            WHERE e.deleted_at IS NOT NULL
+              AND (e.lease_expires_at IS NULL OR e.lease_expires_at <= clock_timestamp())
+            ORDER BY e.deleted_at
+            LIMIT p_limit
+            FOR UPDATE SKIP LOCKED
+        )
+        RETURNING d.id
+    )
+    SELECT count(*) FROM removed
+$$;
+
+-- Returns outdated documents to the queue, but only into free places.
+CREATE FUNCTION requeue_outdated_documents(p_model text, p_queue_limit integer)
+RETURNS bigint
+LANGUAGE plpgsql VOLATILE SECURITY DEFINER SET search_path = public, pg_temp
+AS $$
+DECLARE
+    v_tenant uuid;
+    v_free   bigint;
+    v_ids    uuid[];
+    v_total  bigint := 0;
+BEGIN
+    FOR v_tenant IN
+        SELECT DISTINCT d.tenant_id FROM documents d
+        WHERE d.status = 'ready' AND d.deleted_at IS NULL AND d.embedding_model <> p_model
+        ORDER BY d.tenant_id
+    LOOP
+        PERFORM pg_advisory_xact_lock(1, hashtext(v_tenant::text));
+        SELECT p_queue_limit - count(*) INTO v_free FROM documents d
+        WHERE d.tenant_id = v_tenant
+          AND d.status IN ('queued', 'processing') AND d.deleted_at IS NULL;
+
+        SELECT array_agg(p.id) INTO v_ids FROM (
+            SELECT d.id FROM documents d
+            WHERE d.tenant_id = v_tenant AND d.status = 'ready'
+              AND d.deleted_at IS NULL AND d.embedding_model <> p_model
+            ORDER BY d.created_at
+            LIMIT greatest(v_free, 0)
+            FOR NO KEY UPDATE
+        ) p;
+
+        DELETE FROM chunks c WHERE c.document_id = ANY (v_ids);
+        UPDATE documents d
+        SET status = 'queued', embedding_model = NULL, interruptions = 0, finished_at = NULL
+        WHERE d.id = ANY (v_ids);
+        v_total := v_total + coalesce(cardinality(v_ids), 0);
+    END LOOP;
+    RETURN v_total;
+END
+$$;
+
+GRANT EXECUTE ON FUNCTION authenticate(bytea), check_sources(uuid[]) TO ekp_api;
+GRANT EXECUTE ON FUNCTION index_status(text) TO ekp_api, ekp_operator;
+GRANT EXECUTE ON FUNCTION claim_document(integer), recover_expired_leases(),
+    purge_deleted_documents(integer) TO ekp_worker;
+GRANT EXECUTE ON FUNCTION requeue_outdated_documents(text, integer) TO ekp_operator;
+```
+
+### Connection pooling
+
+A pooled connection serves many tenants in turn, so a tenant setting must never outlive its transaction.
+
+- The setting is always transaction-local. Commit and rollback both remove it, including after an error.
+- Application code gets a connection only through one helper, `tenant_transaction(tenant_id)`. It opens the transaction, sets the tenant and closes the transaction. Session-wide `SET app.tenant_id` and autocommit queries on tenant data are forbidden.
+- If a query runs without the helper, it sees no rows. It cannot see the previous tenant's rows.
+- The API and worker each have their own pool with their own role. They never switch roles with `SET ROLE`.
+- No pooled connection is held during a model call.
+
+Each process uses SQLAlchemy's built-in pool, with at most 10 connections for the API and 5 for the worker. A separate pooler is not needed in the MVP. The design would also work with one that assigns connections per transaction, because it uses only transaction-local settings and locks.
+
+### Isolation tests
+
+These tests run in CI against a real PostgreSQL with the real roles. They extend AC-5 and AC-15.
+
+| Test | Expected result |
+| --- | --- |
+| Every endpoint, as tenant A, with IDs of tenant B | 404 or empty results (AC-5) |
+| Each data query, with its `tenant_id` condition removed | Still no rows of tenant B |
+| Query without a tenant context | No rows |
+| Insert or update with tenant B's ID in the context of tenant A | Rejected |
+| Pool with one connection: tenant A, then tenant B, then no tenant | Each sees only its own rows, and the last sees none |
+| The same, with an error and a rollback after tenant A | No trace of tenant A |
+| Many simultaneous requests of both tenants on a small pool | No mixed results |
+| Worker, in the context of tenant A, reads or writes tenant B's document | No rows, or rejected |
+| API reads users or tokens; operator reads documents, files or chunks | Permission denied |
+| Each role calls functions meant for another role | Permission denied |
+| Chunk of tenant B placed among the sources before the model call | No call to the model, 500, security event (AC-15) |
+| Chunk of tenant B placed among the sources during the model call | Answer discarded, 500, security event (AC-15) |
+| Schema check: every table with `tenant_id` has RLS enabled, and no application role owns a table, is a superuser or can bypass RLS | Passes. This catches new tables added without protection |
 
 ## Key queries
 
-Names starting with `:` are parameters. All times use the database clock, so differences between server clocks do not matter.
+Names starting with `:` are parameters. The queries in this section run inside `tenant_transaction`.
 
-### Authenticate
-
-```sql
-SELECT u.id, u.tenant_id, u.role
-FROM access_tokens t
-JOIN users u ON u.id = t.user_id
-WHERE t.token_hash = :token_hash
-  AND t.revoked_at IS NULL
-  AND t.expires_at > now()
-  AND u.disabled_at IS NULL;
-```
+Lease times use `clock_timestamp()`, not `now()`. `now()` is the start of the transaction, which can be long past after waiting for a lock or inserting many chunks. All times come from the database, so differences between server clocks do not matter.
 
 ### Upload
 
 All statements run in one transaction.
 
 ```sql
--- 1. Uploads of one tenant take turns. This lock does not block inserts
---    that only reference the tenant.
-SELECT id FROM tenants WHERE id = :tenant_id FOR NO KEY UPDATE;
+-- 1. Uploads and re-indexing of one tenant take turns.
+SELECT pg_advisory_xact_lock(1, hashtext(:tenant_id::text));
 
 -- 2. If this returns a row, return that document with 200.
 SELECT id, name, status FROM documents
@@ -246,7 +549,8 @@ WHERE tenant_id = :tenant_id AND content_hash = :content_hash
 
 -- 3. If the result is 100 or more, return 429.
 SELECT count(*) FROM documents
-WHERE tenant_id = :tenant_id AND status = 'queued' AND deleted_at IS NULL;
+WHERE tenant_id = :tenant_id AND status IN ('queued', 'processing')
+  AND deleted_at IS NULL;
 
 -- 4. If this returns no row, start again from step 2.
 INSERT INTO documents (tenant_id, uploaded_by, name, format, size_bytes, content_hash)
@@ -261,41 +565,31 @@ INSERT INTO document_files (document_id, tenant_id, content)
 VALUES (:document_id, :tenant_id, :content);
 ```
 
-### Take a document from the queue
+### Why the queue limit always holds
 
-All statements run in one transaction. The advisory lock makes the count reliable when several workers run.
+Step 3 counts documents that are `processing` as well as `queued`. A document being processed therefore keeps its place in the queue reserved, in case it has to return.
 
-```sql
-SELECT pg_advisory_xact_lock(:claim_lock_key);
+| Event | Effect on `queued` + `processing` |
+| --- | --- |
+| Upload | Plus 1, only if the sum is below 100 |
+| Document taken by the worker | None |
+| Interrupted document returns to the queue | None |
+| Document finishes, fails or is deleted | Minus 1 |
+| Re-indexing | Plus the number of free places at most |
 
--- Continue only if the result is below 2.
-SELECT count(*) FROM documents
-WHERE status = 'processing' AND lease_expires_at > now();
-
-UPDATE documents
-SET status = 'processing',
-    lease_token = gen_random_uuid(),
-    lease_expires_at = now() + interval '60 seconds',
-    processing_started_at = now()
-WHERE id = (
-    SELECT id FROM documents
-    WHERE status = 'queued' AND deleted_at IS NULL
-    ORDER BY created_at
-    LIMIT 1
-    FOR UPDATE SKIP LOCKED
-)
-RETURNING id, tenant_id, format, lease_token;
-```
+Uploads and re-indexing hold the same per-tenant lock while they count and add. The sum can therefore never exceed 100, and neither can the number of waiting documents, with no exception. The cost is that uploads may be refused when 98 documents are waiting and 2 are being processed.
 
 ### Keep the lease
 
-If no row is updated, the worker cancels its work.
+If no row is updated, the worker stops its work. The last condition prevents extensions after the 10-minute limit, even if the worker's own timer fails.
 
 ```sql
 UPDATE documents
-SET lease_expires_at = now() + interval '60 seconds'
-WHERE id = :document_id AND lease_token = :lease_token
-  AND lease_expires_at > now() AND deleted_at IS NULL;
+SET lease_expires_at = clock_timestamp() + interval '60 seconds'
+WHERE id = :document_id AND tenant_id = :tenant_id
+  AND status = 'processing' AND lease_token = :lease_token
+  AND lease_expires_at > clock_timestamp() AND deleted_at IS NULL
+  AND processing_started_at > clock_timestamp() - interval '10 minutes';
 ```
 
 ### Publish
@@ -311,57 +605,32 @@ SET status = 'ready',
     pages_without_text = :pages_without_text,
     lease_token = NULL,
     lease_expires_at = NULL,
-    finished_at = now()
+    finished_at = clock_timestamp()
 WHERE id = :document_id AND tenant_id = :tenant_id
   AND status = 'processing' AND lease_token = :lease_token
   AND lease_expires_at > clock_timestamp() AND deleted_at IS NULL;
 ```
 
-`clock_timestamp()` is used here because `now()` returns the start of the transaction, and inserting many chunks takes time.
+PostgreSQL does not support `COPY FROM` into a table while RLS applies to the role. The chunks are therefore inserted with multi-row `INSERT` statements.
 
-A failure is recorded the same way, with `status = 'failed'` and a `failure_code`.
+A failure is recorded with the same conditions, with `status = 'failed'` and a `failure_code`.
 
-### Recover interrupted documents
+A worker that is stopped normally returns its documents to the queue with the same changes as `recover_expired_leases`, limited to its own lease tokens, without waiting for expiry.
 
-```sql
-UPDATE documents
-SET interruptions = interruptions + 1,
-    status = CASE WHEN interruptions + 1 >= 3 THEN 'failed' ELSE 'queued' END,
-    failure_code = CASE WHEN interruptions + 1 >= 3 THEN 'processing_interrupted' END,
-    finished_at = CASE WHEN interruptions + 1 >= 3 THEN now() END,
-    lease_token = NULL,
-    lease_expires_at = NULL
-WHERE status = 'processing' AND lease_expires_at <= now() AND deleted_at IS NULL;
-```
-
-A worker that is stopped normally runs the same update for its own lease tokens, without waiting for expiry.
-
-### Delete and clean up
+### Delete
 
 ```sql
--- The request: confirm deletion.
-UPDATE documents SET deleted_at = now()
+UPDATE documents SET deleted_at = clock_timestamp()
 WHERE id = :document_id AND tenant_id = :tenant_id AND deleted_at IS NULL
   AND (:is_admin OR uploaded_by = :user_id);
-
--- The worker, every minute: the file and chunks are removed by cascade.
-DELETE FROM documents
-WHERE id IN (
-    SELECT id FROM documents
-    WHERE deleted_at IS NOT NULL
-      AND (lease_expires_at IS NULL OR lease_expires_at <= now())
-    ORDER BY deleted_at
-    LIMIT 10
-    FOR UPDATE SKIP LOCKED
-);
 ```
 
-The worker repeats the cleanup until no rows are left.
+Once a minute, the worker calls `purge_deleted_documents(10)` until it returns 0.
 
 ### Vector search
 
 ```sql
-SELECT c.id, c.tenant_id, c.document_id, d.name, c.content,
+SELECT c.id, c.document_id, d.name, c.content,
        c.page_start, c.page_end, c.line_start, c.line_end,
        1 - (c.embedding <=> :query_embedding) AS score
 FROM chunks c
@@ -369,55 +638,71 @@ JOIN documents d ON d.id = c.document_id AND d.tenant_id = c.tenant_id
 WHERE c.tenant_id = :tenant_id
   AND d.status = 'ready'
   AND d.deleted_at IS NULL
+  AND d.embedding_model = :embedding_model
 ORDER BY c.embedding <=> :query_embedding, c.id
 LIMIT :limit;
 ```
 
-### Final source check
+The condition on `embedding_model` makes it impossible to compare vectors of different models (FR-16).
 
-This runs after the model call and before an answer is returned (FR-38).
+### Source check
 
-```sql
-SELECT s.id,
-       c.tenant_id = :tenant_id                      AS same_tenant,
-       d.status = 'ready' AND d.deleted_at IS NULL   AS available
-FROM unnest(:chunk_ids::uuid[]) AS s (id)
-LEFT JOIN chunks c    ON c.id = s.id
-LEFT JOIN documents d ON d.id = c.document_id;
-```
+`SELECT * FROM check_sources(:chunk_ids)` runs before every model call and again before an answer is returned.
 
 | Result | Response |
 | --- | --- |
-| Any row has `same_tenant` false | 500, and a security event is logged |
-| Otherwise, any row has `available` false or empty | 409 `sources_changed` |
-| All rows are true | The answer is returned |
+| Any chunk is `foreign` | 500, and a security event is logged |
+| Otherwise, any chunk is `unavailable` | 409 `sources_changed` |
+| All chunks are `ok` | Continue |
 
-The query has no tenant filter on purpose. With one, a chunk of another tenant would look like a deleted chunk, and the security event would be missed. It returns only yes/no values.
+## Concurrent operations
 
-## Concurrency summary
+Transactions use PostgreSQL's default isolation level, Read Committed. When two transactions update the same row, the second waits for the first and then checks its own conditions again on the new version of the row. The rules below rely on this.
+
+### Lease expiry, publishing and deletion
+
+| First to commit | Then | Result |
+| --- | --- | --- |
+| Publish | Recovery | The document is `ready`, so recovery skips it |
+| Recovery | Publish by the old worker | Lease token no longer matches. Publishing rolls back, and its chunks disappear |
+| Recovery, then a new worker takes the document | Publish by the old worker | The new lease token differs. The old worker rolls back |
+| Lease expires, recovery has not run yet | Publish | Rejected because the lease has expired. Recovery returns the document to the queue |
+| Deletion | Publish | Rejected because the document is marked as deleted |
+| Publish | Deletion | The `ready` document is marked as deleted and disappears from search at once |
+| Deletion | Recovery | Recovery ignores deleted documents |
+| Deletion | Heartbeat | No row is updated, so the worker stops |
+| Cleanup | Anything from the old worker | The row is gone. Updates change nothing, and the foreign key rejects new chunks |
+
+Four details make this hold:
+
+- **Long inserts do not block others.** Inserting chunks takes only a key-share lock on the document row. Heartbeats, recovery and deletion continue meanwhile. For this reason, `claim_document` and `recover_expired_leases` lock rows with `FOR NO KEY UPDATE`. With the stronger `FOR UPDATE`, they would skip a document for as long as a frozen worker holds uncommitted chunks.
+- **Old and new worker at once.** If an old worker has uncommitted chunks, the new worker's insert of the same `(document_id, ordinal)` waits for it. The old worker then rolls back or is ended by the 60-second transaction timeout, and the new worker continues. Its own `lock_timeout` may end the wait sooner; publishing is then tried again while the lease is valid.
+- **Cleanup waits for the worker.** A deleted document is removed only when it has no valid lease. Because heartbeats stop after deletion, this takes at most 60 seconds. Rows that are locked are skipped and cleaned up in the next run.
+- **No document is searchable twice.** Chunks become visible only together with the status `ready`, in one commit.
+
+### Other cases
 
 | Simultaneous operations | What keeps them safe |
 | --- | --- |
-| Identical uploads | Tenant row lock, and the partial unique index as the guarantee |
-| Uploads near the queue limit | Tenant row lock |
-| Two workers taking work | Advisory lock and `SKIP LOCKED` |
-| Old and new worker on one document | Lease token checked when publishing |
-| Deletion and publishing | Both update the same row; publishing requires `deleted_at IS NULL` |
-| Deletion and answering | Final source check |
+| Identical uploads | Per-tenant lock, and the partial unique index as the guarantee |
+| Uploads near the queue limit; upload and re-indexing | Per-tenant lock |
+| Two workers taking work | Global lock in `claim_document`, and `SKIP LOCKED` |
+| Deletion and answering | Source check before each model call and before the answer |
 | Cleanup and new upload of the same file | Different document IDs |
 
-Transactions use PostgreSQL's default isolation level, Read Committed.
-
-A deletion that commits after the final source check, while the response is being sent, cannot be caught. The answer was correct when it was checked.
+A deletion that commits after the last source check, while the response is being sent, cannot be caught. The answer was correct when it was checked.
 
 ## Changing the embedding model
 
-All searchable documents must use the configured model (FR-16). At startup, the API and worker compare the configured model with `embedding_model` of `ready` documents and refuse to start if they differ. To change the model:
+Re-indexing needs a maintenance window, because a document that is being re-indexed is not searchable.
 
 1. Stop the API and worker, and back up the database.
-2. Run the operator script's re-index command. In one transaction it deletes all chunks, returns all `ready` documents to `queued` and resets their interruption count. The queue limit does not apply to it.
-3. If the vector size changes, alter the empty column in a migration.
-4. Start the services with the new model. Documents become searchable again one by one.
+2. If the vector size changes, run a migration that deletes all chunks and alters the column.
+3. Start the worker with the new model.
+4. Run the operator script's re-index command. It calls `requeue_outdated_documents` repeatedly, filling only free queue places, until `index_status` reports no outdated and no unfinished documents. It then lists documents that failed.
+5. Start the API with the new model.
+
+The API refuses to start while `index_status` reports outdated documents. Users therefore never see a document with the status `ready` that cannot be searched.
 
 ## Adding versions later
 

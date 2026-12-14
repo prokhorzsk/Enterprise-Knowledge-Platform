@@ -1,6 +1,6 @@
 # MVP API
 
-**Status:** Proposed, pending review by both contributors. Nothing described here is implemented yet.
+**Status:** Revised after architecture review, pending approval by both contributors. Nothing described here is implemented yet.
 **Tracking issue:** [#2 Design initial architecture and data model](https://github.com/prokhorzsk/Enterprise-Knowledge-Platform/issues/2)
 
 This document is the HTTP contract of the MVP. The reasons behind it are in [architecture.md](architecture.md). FR numbers refer to the [requirements](requirements.md). All values in the examples are invented.
@@ -94,7 +94,11 @@ Checks run in this order: token, role, size, file name, type, encoding, existing
 | Name | 1 to 255 characters after control characters and any path are removed | 422 `invalid_request` |
 | Type | The name ends in `.pdf` and the content has a PDF header, or it ends in `.txt` and the content has no PDF header and no NUL characters | 415 `unsupported_file_type` |
 | Encoding | TXT is valid UTF-8 | 422 `invalid_encoding` |
-| Queue | Fewer than 100 documents of the tenant are waiting | 429 `queue_full` |
+| Queue | Fewer than 100 documents of the tenant are waiting or being processed | 429 `queue_full` |
+
+Documents being processed count towards the queue limit because they may have to return to the queue after an interruption.
+
+The whole file must arrive within 120 seconds. Otherwise the API returns 408 `upload_timeout` and stores nothing.
 
 The content type sent by the client is ignored.
 
@@ -221,9 +225,23 @@ Response 200:
 
 This is a normal result and means one of two things: no chunk was similar enough to the question, or the model reported that the chunks do not answer it. Technical problems are always returned as errors (FR-39).
 
-### Timing
+### Source checks
 
-An answer request ends within 60 seconds, so clients should use a slightly longer timeout. Answers are not streamed, because they must be checked before any text is shown.
+The API checks that every chunk it uses belongs to the caller's tenant and is still available, both before anything is sent to the language model and before an answer is returned (FR-38).
+
+- If a source was deleted, the response is 409 `sources_changed`. The client can ask again at once.
+- If a source belongs to another tenant, which would be an internal fault, the response is 500 `internal_error` with no further details.
+
+In both cases, the response contains no answer text.
+
+### Timing and retries
+
+- One deadline of 60 seconds covers the whole request. Clients should use a slightly longer timeout.
+- Within it, the server calls the language model at most 3 times in total, whatever the reason. At most one of these calls is a new attempt after an unreadable reply or invalid citations.
+- Clients should not repeat a failed request automatically more than once, because each request has its own budget and cost.
+- Answers are not streamed, because they must be checked before any text is shown.
+
+The language model is chosen by the deployment. A request cannot select it, and a `model` field is rejected like any other unknown field.
 
 ## Health
 
@@ -251,20 +269,21 @@ Programs should use `code`; the wording of `message` may change. For `invalid_re
 | 403 | `forbidden` | Role does not allow the action | No |
 | 404 | `not_found` | Document or path does not exist for this tenant | No |
 | 405 | `method_not_allowed` | Method is not supported on this path | No |
+| 408 | `upload_timeout` | The file did not arrive within 120 seconds | Yes |
 | 409 | `sources_changed` | A source was deleted while the answer was prepared | Yes, at once |
 | 413 | `file_too_large` | File is over the size limit | No |
 | 415 | `unsupported_file_type` | Not PDF or TXT, or the content does not match the name | No |
 | 422 | `empty_file` | File has no content | No |
 | 422 | `invalid_encoding` | TXT is not valid UTF-8 | No |
 | 422 | `invalid_request` | Other invalid input, such as a question that is too long | No |
-| 429 | `queue_full` | The tenant's processing queue is full | Later |
+| 429 | `queue_full` | 100 documents of the tenant are waiting or being processed | Later |
 | 500 | `internal_error` | Unexpected fault, including a source from another tenant | Report it |
-| 502 | `generation_failed` | Model reply was refused, cut off or unreadable twice | Once |
-| 502 | `answer_validation_failed` | Answer still had missing or invalid citations after a new attempt | Once |
-| 503 | `model_unavailable` | Embedding or language model is down, or the time limit passed | Later |
-| 503 | `service_unavailable` | Database is unavailable | Later |
+| 502 | `generation_failed` | The model refused, or its last reply was cut off or unreadable | Once, unless the model refused |
+| 502 | `answer_validation_failed` | The last answer had missing or invalid citations | Once |
+| 503 | `model_unavailable` | Embedding or language model is down or not configured, or the 60-second deadline passed | Later |
+| 503 | `service_unavailable` | Database is unavailable or too slow, or too many uploads are in progress | Later |
 
-The server has already retried temporary model failures before it returns 502 or 503. Responses with 429 or 503 include a `Retry-After` header.
+The code describes the last failure before the call budget or the deadline was used up. The server has already retried temporary failures within that budget. Responses with 429 or 503 include a `Retry-After` header.
 
 ### Document failure codes
 
@@ -276,10 +295,10 @@ These appear in `failure.code` of a document. The upload itself succeeded, so th
 | `pdf_password_protected` | A password is needed to open the PDF | Remove the password |
 | `pdf_too_many_pages` | The PDF has more than 300 pages | Split it |
 | `no_extractable_text` | The file contains no readable text, for example only scans | Provide a version with text |
-| `time_limit_exceeded` | Processing took more than 10 minutes | Split the file |
-| `memory_limit_exceeded` | Processing needed more than 1 GB of memory | Split or simplify the file |
+| `time_limit_exceeded` | Reading, splitting, embedding and saving took more than 10 minutes | Split the file |
+| `memory_limit_exceeded` | Processing, including the embedding model, needed more than 1 GB of memory | Split or simplify the file |
 | `text_limit_exceeded` | The file contains more than 20 million characters | Split the file |
-| `embedding_unavailable` | The embedding model failed repeatedly | Upload it again later |
+| `embedding_unavailable` | The embedding model failed or stopped responding 3 times | Upload it again later |
 | `processing_interrupted` | Processing was interrupted 3 times | Upload it again; report it if it repeats |
 | `internal_error` | Unexpected fault | Report it |
 
