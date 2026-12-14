@@ -159,7 +159,7 @@ CREATE TABLE documents (
     interruptions         smallint NOT NULL DEFAULT 0 CHECK (interruptions BETWEEN 0 AND 3),
     lease_token           uuid,
     lease_expires_at      timestamptz,
-    processing_started_at timestamptz,
+    processing_deadline   timestamptz,
     created_at            timestamptz NOT NULL DEFAULT now(),
     finished_at           timestamptz,
     deleted_at            timestamptz,
@@ -168,6 +168,9 @@ CREATE TABLE documents (
     FOREIGN KEY (uploaded_by, tenant_id) REFERENCES users (id, tenant_id),
     CHECK ((status = 'processing') = (lease_token IS NOT NULL)),
     CHECK ((lease_token IS NULL) = (lease_expires_at IS NULL)),
+    -- A lease never outlives the processing deadline.
+    CHECK (status <> 'processing' OR processing_deadline IS NOT NULL),
+    CHECK (lease_expires_at <= processing_deadline),
     CHECK ((status = 'failed') = (failure_code IS NOT NULL)),
     CHECK ((status = 'ready') = (embedding_model IS NOT NULL))
 );
@@ -301,7 +304,9 @@ CREATE POLICY operator_rows ON access_tokens TO ekp_operator USING (true) WITH C
 
 GRANT EXECUTE ON FUNCTION current_tenant_id() TO ekp_api, ekp_worker;
 
-GRANT SELECT, INSERT ON documents, document_files TO ekp_api;
+GRANT SELECT ON documents, document_files TO ekp_api;
+GRANT INSERT (tenant_id, uploaded_by, name, format, size_bytes, content_hash) ON documents TO ekp_api;
+GRANT INSERT (document_id, tenant_id, content) ON document_files TO ekp_api;
 GRANT UPDATE (deleted_at) ON documents TO ekp_api;
 GRANT SELECT ON chunks TO ekp_api;
 
@@ -312,6 +317,8 @@ GRANT INSERT ON chunks TO ekp_worker;
 
 GRANT SELECT, INSERT, UPDATE ON tenants, users, access_tokens TO ekp_operator;
 ```
+
+The API can set only the listed columns, so a new document always starts as `queued`, and only the worker can make it `ready`.
 
 A table with RLS and no matching policy shows no rows. The API role also has no privileges on `tenants`, `users` or `access_tokens`, so it cannot list tokens or users at all.
 
@@ -380,23 +387,26 @@ AS $$
 $$;
 
 -- Takes the oldest queued document, unless p_max_active documents are being processed.
-CREATE FUNCTION claim_document(p_max_active integer)
+CREATE FUNCTION claim_document(p_max_active integer, p_time_limit interval)
 RETURNS TABLE (document_id uuid, tenant_id uuid, format text, lease_token uuid)
 LANGUAGE plpgsql VOLATILE SECURITY DEFINER SET search_path = public, pg_temp
 AS $$
+DECLARE
+    v_now timestamptz;
 BEGIN
     PERFORM pg_advisory_xact_lock(2, 0);
+    v_now := clock_timestamp();  -- read after waiting for the lock
     IF (SELECT count(*) FROM documents d
         WHERE d.status = 'processing'
-          AND d.lease_expires_at > clock_timestamp()) >= p_max_active THEN
+          AND d.lease_expires_at > v_now) >= p_max_active THEN
         RETURN;
     END IF;
     RETURN QUERY
         UPDATE documents d
         SET status = 'processing',
             lease_token = gen_random_uuid(),
-            lease_expires_at = clock_timestamp() + interval '60 seconds',
-            processing_started_at = clock_timestamp()
+            lease_expires_at = v_now + least(interval '60 seconds', p_time_limit),
+            processing_deadline = v_now + p_time_limit
         WHERE d.id = (
             SELECT q.id FROM documents q
             WHERE q.status = 'queued' AND q.deleted_at IS NULL
@@ -408,15 +418,20 @@ BEGIN
 END
 $$;
 
+-- A lease that reached the processing deadline means that the time limit was used up.
+-- Any other expired lease is an interruption.
 CREATE FUNCTION recover_expired_leases()
 RETURNS TABLE (document_id uuid, tenant_id uuid, new_status text)
 LANGUAGE sql VOLATILE SECURITY DEFINER SET search_path = public, pg_temp
 AS $$
     UPDATE documents d
     SET interruptions = d.interruptions + 1,
-        status = CASE WHEN d.interruptions + 1 >= 3 THEN 'failed' ELSE 'queued' END,
-        failure_code = CASE WHEN d.interruptions + 1 >= 3 THEN 'processing_interrupted' END,
-        finished_at = CASE WHEN d.interruptions + 1 >= 3 THEN clock_timestamp() END,
+        status = CASE WHEN d.lease_expires_at >= d.processing_deadline
+                        OR d.interruptions + 1 >= 3 THEN 'failed' ELSE 'queued' END,
+        failure_code = CASE WHEN d.lease_expires_at >= d.processing_deadline THEN 'time_limit_exceeded'
+                            WHEN d.interruptions + 1 >= 3 THEN 'processing_interrupted' END,
+        finished_at = CASE WHEN d.lease_expires_at >= d.processing_deadline
+                             OR d.interruptions + 1 >= 3 THEN clock_timestamp() END,
         lease_token = NULL,
         lease_expires_at = NULL
     WHERE d.id IN (
@@ -491,7 +506,7 @@ $$;
 
 GRANT EXECUTE ON FUNCTION authenticate(bytea), check_sources(uuid[]) TO ekp_api;
 GRANT EXECUTE ON FUNCTION index_status(text) TO ekp_api, ekp_operator;
-GRANT EXECUTE ON FUNCTION claim_document(integer), recover_expired_leases(),
+GRANT EXECUTE ON FUNCTION claim_document(integer, interval), recover_expired_leases(),
     purge_deleted_documents(integer) TO ekp_worker;
 GRANT EXECUTE ON FUNCTION requeue_outdated_documents(text, integer) TO ekp_operator;
 ```
@@ -524,6 +539,8 @@ These tests run in CI against a real PostgreSQL with the real roles. They extend
 | Worker, in the context of tenant A, reads or writes tenant B's document | No rows, or rejected |
 | API reads users or tokens; operator reads documents, files or chunks | Permission denied |
 | Each role calls functions meant for another role | Permission denied |
+| API inserts a document with the status `ready`; worker changes `processing_deadline` | Permission denied |
+| Every query in this document, run with the role that uses it | Succeeds |
 | Chunk of tenant B placed among the sources before the model call | No call to the model, 500, security event (AC-15) |
 | Chunk of tenant B placed among the sources during the model call | Answer discarded, 500, security event (AC-15) |
 | Schema check: every table with `tenant_id` has RLS enabled, and no application role owns a table, is a superuser or can bypass RLS | Passes. This catches new tables added without protection |
@@ -581,15 +598,14 @@ Uploads and re-indexing hold the same per-tenant lock while they count and add. 
 
 ### Keep the lease
 
-If no row is updated, the worker stops its work. The last condition prevents extensions after the 10-minute limit, even if the worker's own timer fails.
+If no row is updated, the worker stops its work. `processing_deadline` is set once, when the document is taken, and the worker has no privilege to change it. The lease is extended by 60 seconds or up to the deadline, whichever is earlier. A `CHECK` constraint enforces the same rule, so even a faulty query cannot extend a lease further.
 
 ```sql
 UPDATE documents
-SET lease_expires_at = clock_timestamp() + interval '60 seconds'
+SET lease_expires_at = least(clock_timestamp() + interval '60 seconds', processing_deadline)
 WHERE id = :document_id AND tenant_id = :tenant_id
   AND status = 'processing' AND lease_token = :lease_token
-  AND lease_expires_at > clock_timestamp() AND deleted_at IS NULL
-  AND processing_started_at > clock_timestamp() - interval '10 minutes';
+  AND lease_expires_at > clock_timestamp() AND deleted_at IS NULL;
 ```
 
 ### Publish
@@ -597,7 +613,7 @@ WHERE id = :document_id AND tenant_id = :tenant_id
 Inserting the chunks and the update below run in one transaction. If the update changes no row, the transaction is rolled back.
 
 ```sql
--- Insert all chunks with COPY, then:
+-- Insert all chunks with multi-row INSERT statements, then:
 
 UPDATE documents
 SET status = 'ready',
@@ -611,11 +627,11 @@ WHERE id = :document_id AND tenant_id = :tenant_id
   AND lease_expires_at > clock_timestamp() AND deleted_at IS NULL;
 ```
 
-PostgreSQL does not support `COPY FROM` into a table while RLS applies to the role. The chunks are therefore inserted with multi-row `INSERT` statements.
+PostgreSQL does not support `COPY FROM` into a table while RLS applies to the role. For this reason `INSERT` is used. Because publishing requires a valid lease, it can never succeed after the deadline.
 
-A failure is recorded with the same conditions, with `status = 'failed'` and a `failure_code`.
+A failure is recorded in the same way, with `status = 'failed'` and a `failure_code`, but without the condition on `lease_expires_at`. The worker can then still record `time_limit_exceeded` when the lease has just ended at the deadline. This is safe, because the lease token stops matching as soon as anyone else takes over. If the worker cannot record it, `recover_expired_leases` does.
 
-A worker that is stopped normally returns its documents to the queue with the same changes as `recover_expired_leases`, limited to its own lease tokens, without waiting for expiry.
+A worker that is stopped normally records an interruption for its own lease token without waiting for expiry: `queued`, or `failed` with `processing_interrupted` the third time.
 
 ### Delete
 
@@ -666,7 +682,8 @@ Transactions use PostgreSQL's default isolation level, Read Committed. When two 
 | Publish | Recovery | The document is `ready`, so recovery skips it |
 | Recovery | Publish by the old worker | Lease token no longer matches. Publishing rolls back, and its chunks disappear |
 | Recovery, then a new worker takes the document | Publish by the old worker | The new lease token differs. The old worker rolls back |
-| Lease expires, recovery has not run yet | Publish | Rejected because the lease has expired. Recovery returns the document to the queue |
+| Lease expires, recovery has not run yet | Publish | Rejected because the lease has expired. Recovery then handles the document |
+| Processing deadline passes | Heartbeat or publish | Rejected, because the lease ended at the deadline. The document fails with `time_limit_exceeded` and does not return to the queue |
 | Deletion | Publish | Rejected because the document is marked as deleted |
 | Publish | Deletion | The `ready` document is marked as deleted and disappears from search at once |
 | Deletion | Recovery | Recovery ignores deleted documents |
@@ -699,7 +716,7 @@ Re-indexing needs a maintenance window, because a document that is being re-inde
 1. Stop the API and worker, and back up the database.
 2. If the vector size changes, run a migration that deletes all chunks and alters the column.
 3. Start the worker with the new model.
-4. Run the operator script's re-index command. It calls `requeue_outdated_documents` repeatedly, filling only free queue places, until `index_status` reports no outdated and no unfinished documents. It then lists documents that failed.
+4. Run the operator script's re-index command. It calls `requeue_outdated_documents` repeatedly, filling only free queue places, until `index_status` reports no outdated and no unfinished documents. Documents that failed are named by ID in the worker's log and shown to their tenant in the document list. The operator role cannot read them.
 5. Start the API with the new model.
 
 The API refuses to start while `index_status` reports outdated documents. Users therefore never see a document with the status `ready` that cannot be searched.

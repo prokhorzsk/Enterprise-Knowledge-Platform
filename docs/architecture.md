@@ -19,9 +19,9 @@ flowchart LR
             api["API process<br/>FastAPI"]
             qembed["Query embedding<br/>subprocess"]
         end
-        subgraph workerservice["Worker service"]
+        subgraph workerservice["Worker service, 2 containers"]
             worker["Supervisor<br/>queue, limits, publishing,<br/>recovery, cleanup"]
-            pipeline["Pipeline subprocess<br/>one per document:<br/>extract, split, embed"]
+            pipeline["Pipeline subprocess<br/>one document at a time:<br/>extract, split, embed"]
         end
         cli["Operator script"]
         db[("PostgreSQL + pgvector<br/>users, files, queue,<br/>chunks, vectors")]
@@ -56,7 +56,7 @@ Code modules follow the same lines: `auth`, `documents`, `ingestion`, `retrieval
 
 ## 2. Technology stack
 
-Issue [#3](https://github.com/prokhorzsk/Enterprise-Knowledge-Platform/issues/3) requires FastAPI, PostgreSQL and Docker Compose but names no versions and does not mention pgvector. The table below is the version baseline proposed for issue #3. The listed versions were current on 13 December 2026. Issue #3 pins exact versions in a lock file, and updates then go through pull requests.
+Issue [#3](https://github.com/prokhorzsk/Enterprise-Knowledge-Platform/issues/3) requires FastAPI, PostgreSQL and Docker Compose but names no versions and does not mention pgvector. The table below is a version baseline proposed for issue #3. It is not binding, and stays unchanged until both contributors agree on it in issue #3. The listed versions were current on 13 December 2026. After agreement, issue #3 pins exact versions in a lock file.
 
 | Area | Choice | Version line | Reason |
 | --- | --- | --- | --- |
@@ -123,10 +123,10 @@ stateDiagram-v2
 
 Deletion is not a status. It is a separate marker that can be set in any state and cannot be undone.
 
-The supervisor has two processing slots and checks for work every 2 seconds. For each document:
+The worker service runs as two containers from the same image. Each has one supervisor that processes one document at a time and checks for work every 2 seconds. For each document:
 
-1. **Take a lease.** The oldest queued document becomes `processing`, with a random lease token that expires in 60 seconds. At most 2 leases exist in the whole deployment, even if a second worker is started by mistake.
-2. **Keep the lease.** A heartbeat extends it every 15 seconds. If the lease is lost or the document was deleted, the supervisor kills the subprocess. It also does so if it could not extend the lease for 50 seconds, so work stops before the lease expires.
+1. **Take a lease.** The oldest queued document becomes `processing`, with a random lease token that expires in 60 seconds and an absolute deadline 10 minutes away. At most 2 leases exist in the whole deployment, even if a third worker container is started by mistake.
+2. **Keep the lease.** A heartbeat extends it every 15 seconds, but never beyond the deadline. If the lease is lost or the document was deleted, the supervisor kills the subprocess. It also does so if it could not extend the lease for 50 seconds, so work stops before the lease expires.
 3. **Run the pipeline.** A new subprocess does three stages and reports progress after each page and each batch:
    - **Extract** text with page or line numbers. Corrupted, password-protected, over-long and text-free files are reported, and so are PDF pages without text. NUL characters are removed because PostgreSQL text cannot store them.
    - **Split** into chunks of at most 400 tokens, counted with the embedding model's own tokenizer, with an overlap of about 50 tokens. Splits prefer paragraph and sentence ends. This stays below the model's 512-token maximum, so no text is silently cut.
@@ -153,26 +153,38 @@ A thread that hangs in native code cannot be stopped, but a process can. For thi
 
 - The 10-minute timer uses a monotonic clock and starts when the lease is taken. Restarting the subprocess does not reset it.
 - An embedding failure or hang is tried at most 3 times in total, and then the document fails with `embedding_unavailable`.
-- As a second line of defence, the database does not extend a lease after 10 minutes, whatever the worker does.
+- As a second line of defence, the database stores the deadline and never lets a lease end after it. Without a valid lease nothing can be published, whatever the worker does. A document whose lease reached the deadline fails with `time_limit_exceeded` and is not processed again. This includes the rare case of a worker that crashes in the last minute before the deadline.
 - If the supervisor itself stops responding for 30 seconds, a separate watchdog thread ends the process. Docker Compose restarts it, and the leases expire.
-- The subprocess is killed together with any processes it started, and it ends by itself if the supervisor dies.
+- To stop the pipeline, the supervisor kills every other process in its container. Nothing can escape by starting a new process group, because the container holds only this one document's work.
 
 **Memory and disk**
 
 | What | Limit | How it is enforced |
 | --- | --- | --- |
-| Pipeline subprocess, including the embedding model | 1 GB | The kernel refuses more private memory (`RLIMIT_DATA`). In addition, the supervisor checks resident memory twice a second and kills the subprocess above 1 GB |
+| One worker container: supervisor, pipeline subprocess, anything it starts, and the embedding model | 1 GB in total, no swap | The container's cgroup v2 limit (`memory.max`), enforced by the kernel |
+| Processes in one worker container | 64 | The container's `pids.max` |
 | Output file of one document | 200 MB | `RLIMIT_FSIZE` |
 | Extracted text | 20 million characters | Counted during extraction, which stops at the limit |
-| Temporary directory | 512 MB | Size of the mounted file system |
-| Worker container | 3 GB | Container limit: two subprocesses, the temporary directory and the supervisor |
 | Uploads handled at once | 5 per API process | Others wait up to 10 seconds, then get 503 `service_unavailable` |
 
-- If the container limit is reached anyway, the kernel should end a subprocess and not the supervisor. Subprocesses are marked as the preferred victims (`oom_score_adj`).
+```yaml
+worker:
+  scale: 2                    # one document per container
+  mem_limit: 1000000000       # bytes; memory.max for the whole process tree
+  memswap_limit: 1000000000   # equal to mem_limit, so no swap
+  pids_limit: 64
+  restart: unless-stopped
+```
+
+- **Why the container is the limit.** A cgroup counts the memory of all its processes together, and new processes join it automatically. Limits per process (`RLIMIT_*`) would not stop several processes that are each below the limit, and regular measurements could miss a fast increase.
+- **Why one document per container.** The limit then applies to exactly one document, and running out of memory cannot affect another one (FR-35). A separate cgroup per document inside a shared container was rejected, because containers normally cannot create cgroups without extra privileges. This adds no new service: both containers run the same worker.
+- **What happens at the limit.** The kernel kills a process in this container only. The pipeline subprocess is marked as the preferred victim (`oom_score_adj`), so the supervisor should survive. It sees the `oom_kill` counter in `memory.events` rise, stops the rest of the pipeline and records `memory_limit_exceeded`. If the supervisor is killed too, the container restarts and the document counts as interrupted, at most 3 times.
+- **Temporary files** are on a disk volume, not in memory (`tmpfs`), because `tmpfs` would use up the same 1 GB. The supervisor empties the directory before each document.
+- **Check at startup.** The worker reads `memory.max` and `memory.swap.max` and refuses to start if cgroup v2 is missing, the memory limit is absent or above 1 GB, or swap is allowed. A wrong deployment therefore cannot run without limits.
 - The supervisor streams files and results in parts, so its own memory does not grow with the document.
 - A memory failure is not retried, because it would happen again. The document fails with `memory_limit_exceeded`.
 
-**To verify before relying on it:** the memory needed by the embedding model and its runtime inside the 1 GB limit has not been measured. The first ingestion task must measure it. If it does not fit, smaller batches come first. Raising the limit would need a change of FR-34.
+**To verify before relying on it:** the memory needed by the supervisor, the embedding model and its runtime together inside the 1 GB limit has not been measured. The first ingestion task must measure it. If it does not fit, smaller batches come first. Raising the limit would need a change of FR-34.
 
 The subprocess starts with an empty environment and receives no credentials or database connection. This limits damage, but it is not a complete security sandbox. Containers also run as a non-root user with a read-only file system.
 
@@ -274,7 +286,7 @@ Each answer request has one deadline and one budget, created when the request ar
 | Rule | Value |
 | --- | --- |
 | Deadline for the whole request | 60 seconds, including database, embedding, calls and waiting between them |
-| Calls to the Claude API | At most 3 in total, for any reason |
+| Calls to the Claude API | At most 3 in total, for any reason (FR-30, FR-34) |
 | New attempts because a reply was unreadable or had invalid citations | At most 1 of those 3 calls |
 | Timeout of one call | 30 seconds, or the time left minus 2 seconds if that is shorter |
 | Last moment to start a call | When at least 5 seconds are left |
@@ -294,11 +306,11 @@ The budget limits cost as well as time. A call that timed out on our side may st
 
 | Task | Runs | Purpose |
 | --- | --- | --- |
-| Processing | Every 2 seconds while a slot is free | Take and process queued documents |
+| Processing | Every 2 seconds while the container is idle | Take and process queued documents |
 | Lease recovery | Every 15 seconds | Return interrupted documents to the queue, or fail them after the third interruption |
 | Cleanup | Every minute | Remove documents marked as deleted |
 
-Recovery and cleanup run separately from the processing slots, so long documents do not delay them. All tasks can run more than once without harm. The queue is first in, first out across tenants, so a tenant that uploads many files can delay others. This is accepted for the MVP.
+Recovery and cleanup run in both worker containers, separately from processing, so long documents do not delay them. All tasks can run more than once or at the same time without harm. The queue is first in, first out across tenants, so a tenant that uploads many files can delay others. This is accepted for the MVP.
 
 ## 7. Errors and recovery
 
@@ -442,9 +454,9 @@ The request uses only features that all three models share: structured output, e
 
 ### D9. Processing in a subprocess
 
-**Decision:** run extraction, splitting and embedding of each document in its own subprocess.
+**Decision:** run extraction, splitting and embedding of each document in its own subprocess, with one document per worker container.
 
-- It is the only way to stop hung native code and to limit memory per document.
+- A subprocess can be stopped when native code hangs. The container's cgroup limits the memory of the whole process tree.
 - **Alternatives:** threads cannot be stopped or limited. One long-lived embedding process for all documents would avoid loading the model repeatedly, but one document could then delay or break another.
 - **Trade-off:** the model is loaded for each document.
 - **Revisit if** loading takes a significant share of the time for typical documents.
@@ -477,16 +489,13 @@ These are places where the design interprets or slightly extends the requirement
 | Topic | Interpretation |
 | --- | --- |
 | Versions and issue #3 | Issue #3 names no versions and no pgvector. The baseline in section 2 is a proposal and should be added to the issue |
-| Queue limit (FR-34) and recovery (FR-31) | Taken together, they conflict if a document returns to a full queue. Reserving its place solves this, but uploads may be refused when 98 documents wait and 2 are being processed |
-| Retries (FR-30) and new attempt (FR-26) | Read separately, they allow up to 6 calls. The design allows 3 in total |
+| Changes to the requirements | FR-26, FR-30, FR-34, FR-35, FR-38, the error table, AC-7 and AC-15 were clarified to match this design. The main points are that documents being processed count towards the queue limit, and that 3 model calls per answer cover all reasons. Both contributors must approve these changes |
 | Tenant filter (FR-3) and source check (FR-38) | FR-38 needs to recognize another tenant's chunk, which a tenant filter hides. The function `check_sources` is the only place where this is possible |
 | Status `ready` (FR-8) and re-indexing (FR-16) | Documents indexed with an old model are `ready` but not searchable. Re-indexing therefore happens while the API is stopped |
 | Version entity | Issue #2 names it, the requirements exclude it (see D7) |
-| Processing time | The 10-minute limit applies to each attempt, not to all attempts together |
-| Memory limit | The 1 GB covers extraction, splitting and the embedding model. Whether the model fits is not yet measured |
+| Processing time | The 10-minute deadline is set anew for each attempt after an interruption, so the time of all attempts together can be longer |
+| Memory limit | The 1 GB covers the whole worker container. Whether the embedding model fits is not yet measured |
 | File size | 20 MB means 20,000,000 bytes. A TXT file within the limit then always fits the limit of 20 million characters |
 | Uncited statements | A statement without a source fails validation (stricter than FR-26, in line with FR-20) |
-| Extra errors | 408 `upload_timeout` and 503 `service_unavailable` are not in the requirements |
 | API documentation and FR-1 | The interactive documentation page cannot send a token when a browser opens it. It is off by default and enabled by a setting for local development. It shows no tenant data |
-| Open questions in the requirements | Section 11 of the requirements still lists the models and authentication as open. Update it when this design is approved |
 | Miro board | The [architecture board](https://miro.com/app/board/uXjVED5vou8=/) was not accessible while this was written. Issue #2 asks for it to be reviewed, so differences must be checked |
