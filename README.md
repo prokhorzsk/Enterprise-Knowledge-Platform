@@ -46,10 +46,10 @@ All tests, including those that need PostgreSQL:
 docker compose run --rm --build test
 ```
 
-Linter and formatting check:
+Linter, formatting and type checks:
 
 ```bash
-docker compose run --rm --build --no-deps test sh -c "ruff check --no-cache . && ruff format --no-cache --check ."
+docker compose run --rm --build --no-deps test sh -c "ruff check --no-cache . && ruff format --no-cache --check . && mypy --cache-dir=/dev/null"
 ```
 
 ### Develop without rebuilding the image
@@ -70,6 +70,7 @@ In `backend/`:
 uv run pytest                              # fast tests, no database
 uv run --env-file ../.env pytest -m ""     # all tests
 uv run ruff check . && uv run ruff format --check .
+uv run mypy                                # strict type check of app/
 ```
 
 Dependencies are declared in `backend/pyproject.toml`, and `backend/uv.lock` pins their exact versions. Change them with `uv add` or `uv remove`, and commit both files.
@@ -94,4 +95,4 @@ compose.yaml       database, API and test runner
 
 ## Development workflow
 
-Track work in issues, implement changes in feature branches, submit pull requests with tests, and request peer review before merging. Use synthetic documents for development and evaluation; never commit credentials or confidential data.
+Track work in issues, implement changes in feature branches, submit pull requests with tests, and request peer review before merging. [CONTRIBUTING.md](CONTRIBUTING.md) describes the process, the CI checks and the review rules. Use synthetic documents for development and evaluation; never commit credentials or confidential data.
