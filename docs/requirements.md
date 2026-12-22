@@ -99,15 +99,16 @@ All documents in a tenant are visible to all its users. The MVP is therefore uns
 
 | Resource | Limit |
 | --- | --- |
-| Processing time per document, excluding time in the queue | 10 minutes |
-| Memory for processing one document | 1 GB |
+| Processing time per document, excluding time in the queue; starts again after an interruption | 10 minutes |
+| Memory for processing one document, including the embedding model and all processes involved | 1 GB |
 | Text extracted from one document | 20 million characters |
 | Documents processed at the same time | 2 per deployment |
-| Documents waiting in the queue | 100 per tenant |
+| Documents waiting in the queue or being processed | 100 per tenant |
 | One call to an embedding or language model | 30 seconds |
 | One answer request, including all retries | 60 seconds |
+| Language model calls for one answer request, for any reason | 3 |
 
-- **FR-35** A document that exceeds its time, memory or text limit must be stopped and become `failed` with a reason that names the limit. Other documents and API requests must not be affected. When a tenant's queue is full, new uploads must be refused until there is room.
+- **FR-35** A document that exceeds its time, memory or text limit must be stopped and become `failed` with a reason that names the limit. Other documents and API requests must not be affected. When a tenant's queue is full, new uploads must be refused until there is room. Documents being processed count towards the limit, so that they can return to the queue after an interruption without exceeding it.
 
 A file that passes upload validation can still exceed a processing limit. This is most likely for TXT files close to 20 MB.
 
@@ -148,8 +149,8 @@ The system applies these rules in order:
 
 - **FR-24** If no retrieved chunk reaches the configured similarity threshold, or there are no chunks at all, return `insufficient_evidence` without calling the language model.
 - **FR-25** Instruct the model to use only the supplied chunks, and to report insufficient evidence explicitly when they do not answer the question. If it does so, return `insufficient_evidence`.
-- **FR-26** Before returning an answer, verify that it has at least one citation and that every citation refers to a chunk supplied for this request. If the check fails, generate the answer once more. If it fails again, return the error `answer_validation_failed`.
-- **FR-38** As the last step, check again in the database that every chunk supplied to the model belongs to the user's tenant and that its document is still `ready`. If a document is no longer available, discard the answer and return the error `sources_changed`. If a chunk belongs to another tenant, discard the answer, return a generic internal error and log a security event. All supplied chunks are checked, not only cited ones, because any of them may have influenced the answer.
+- **FR-26** Before returning an answer, verify that it has at least one citation and that every citation refers to a chunk supplied for this request. If the check fails, generate the answer once more, if the call and time limits in FR-34 still allow it. If the last answer is still invalid, return the error `answer_validation_failed`.
+- **FR-38** Before every call to the language model, and again as the last step before returning an answer, check in the database that every chunk supplied to the model belongs to the user's tenant and that its document is still `ready`. If a document is no longer available, send nothing, discard any answer and return the error `sources_changed`. If a chunk belongs to another tenant, send nothing, discard any answer, return a generic internal error and log a security event. All supplied chunks are checked, not only cited ones, because any of them may have influenced the answer.
 - **FR-39** `insufficient_evidence` must be returned only in the cases described in FR-24 and FR-25. Technical failures must be returned as errors with their own codes (see [section 6](#6-error-handling)), because otherwise the user would wrongly conclude that the documents contain no answer.
 
 Two further rules apply to what the answer says:
@@ -162,7 +163,7 @@ Two further rules apply to what the answer says:
 ## 6. Error handling
 
 - **FR-29** Every error response must contain a stable error code, a readable message and a request ID. It must not expose stack traces, secrets or another tenant's data.
-- **FR-30** Temporary failures of the embedding or language model must be retried a limited number of times (at most 3 attempts in total) with increasing delays, within the time limits in FR-34.
+- **FR-30** Temporary failures of the embedding or language model must be retried a limited number of times (at most 3 attempts in total) with increasing delays, within the time limits in FR-34. For one answer request, the limit of 3 calls to the language model covers all reasons together, including the new attempt in FR-26.
 - **FR-31** Documents left in `queued` or `processing` after a restart must be picked up again without creating duplicate chunks. A document whose processing is interrupted 3 times must become `failed`, so that one harmful file cannot cause endless restarts.
 
 | Situation | Expected behaviour |
@@ -174,17 +175,20 @@ Two further rules apply to what the answer says:
 | File is too large | 413 |
 | Unsupported type, or content does not match the extension | 415 |
 | Empty file, invalid encoding, or invalid query length | 422 |
-| Tenant's processing queue is full | 429 |
+| Tenant's processing queue is full, including documents being processed | 429 |
+| File does not arrive within 120 seconds | 408; nothing is stored |
+| Database is unavailable, or too many uploads are in progress | 503 `service_unavailable` |
 | File cannot be processed, or exceeds a processing limit | Document becomes `failed` with a reason; no automatic retry |
 | Model service is down during processing | Retries, then `failed`; the user can upload the file again |
 | Model service is down or times out during search or answering | Retries, then 503 `model_unavailable` |
-| Model reply is empty, cut off or unreadable | One new attempt, then 502 `generation_failed` |
-| Answer has no citation or cites an unknown chunk | One new attempt, then 502 `answer_validation_failed` |
+| Model reply is empty, cut off or unreadable | At most one new attempt, then 502 `generation_failed` |
+| Model refuses to answer | 502 `generation_failed`, no new attempt |
+| Answer has no citation or cites an unknown chunk | At most one new attempt, then 502 `answer_validation_failed` |
 | A source was deleted while the answer was being prepared | 409 `sources_changed`; the user can ask again |
 | A source belongs to another tenant (internal fault) | 500 with a generic message; a security event is logged |
 | Not enough evidence | 200 with `insufficient_evidence`; this is a valid outcome, not an error |
 
-An answer request makes at most one new attempt in total for unreadable or invalid replies.
+An answer request makes at most one new attempt in total for unreadable or invalid replies, and at most 3 calls to the language model for all reasons together. The error returned is that of the last failure.
 
 ## 7. Non-functional requirements
 
@@ -265,7 +269,7 @@ The MVP is accepted when every check below passes. AC-1 to AC-10 and AC-13 to AC
 | AC-4 | Every cell of the role table in section 3 is enforced, and unauthenticated requests are refused. | FR-1 |
 | AC-5 | With two tenants loaded, no list, search, answer, download or delete request reaches the other tenant's data, even when its IDs are supplied. | FR-2, 3, 4 |
 | AC-6 | An answer's citations match the stored chunk text and location, and the original file can be downloaded. | FR-19, 21, 22, 23 |
-| AC-7 | `insufficient_evidence` is returned when no chunk passes the threshold (with no model call) and when the model reports insufficient evidence. An unavailable model, an unreadable reply, and an answer with no citation or an unknown one each return their own error instead, after the allowed attempts. | FR-19, 24, 25, 26, 39 |
+| AC-7 | `insufficient_evidence` is returned when no chunk passes the threshold (with no model call) and when the model reports insufficient evidence. An unavailable model, an unreadable reply, and an answer with no citation or an unknown one each return their own error instead, after the allowed attempts. No mix of failures causes more than 3 model calls. | FR-19, 24, 25, 26, 39 |
 | AC-8 | A document deleted while queued, during extraction, during embedding, just before becoming `ready`, or when `ready` is not found afterwards and never returns. Its file, chunks and vectors are removed, even if cleanup is interrupted by a restart. The same file uploaded again straight away is unaffected by that cleanup. | FR-12, 13, 36, 37 |
 | AC-9 | With the model service unavailable, searching and answering return 503 and processing ends in `failed` after the allowed attempts, leaving no chunks. | FR-12, 29, 30 |
 | AC-10 | Stopping the application during processing and restarting it brings the document to `ready` with no duplicate chunks. After a third interruption the document becomes `failed`. | FR-31, NFR-4 |
@@ -273,7 +277,7 @@ The MVP is accepted when every check below passes. AC-1 to AC-10 and AC-13 to AC
 | AC-12 | A published performance report shows that NFR-1 to NFR-3 are met, and a reviewer has confirmed FR-16 to FR-18 and the remaining non-functional requirements. | FR-16, 17, 18, NFR-1 to NFR-12 |
 | AC-13 | Uploading the same file twice, and at least 10 times at the same moment, creates one document, and every response returns its ID. The same file in another tenant creates a separate document. A file whose document failed can be uploaded again. | FR-32, 33 |
 | AC-14 | With limits lowered for the test, documents that exceed the time, memory and text limits each become `failed` with the matching reason, while another document still reaches `ready` and the API responds. No more than the allowed number are processed at once, a full queue returns 429, and slow model calls and answer requests end at their limits. | FR-34, 35 |
-| AC-15 | If a source is deleted after retrieval but before the answer is returned, the response is `sources_changed` with no answer text. If a chunk from another tenant is deliberately placed among the sources, no answer is returned and a security event is logged. | FR-38 |
+| AC-15 | If a source is deleted after retrieval but before the answer is returned, the response is `sources_changed` with no answer text. If a chunk from another tenant is deliberately placed among the sources, no answer is returned and a security event is logged. If either problem exists before a model call, nothing is sent to the model. | FR-38 |
 | AC-16 | The evaluation report shows that the prompt injection scenario TS-1 meets its target. | FR-28 |
 | AC-17 | The evaluation report shows that the contradictory sources scenario TS-2 meets its target. | FR-27 |
 | AC-18 | The evaluation report shows that the partly supported answer scenario TS-3 meets its target. | FR-27 |
@@ -305,11 +309,12 @@ The order is indicative. None of this is a commitment, and no MVP work should be
 | PDF length | At most 300 pages. |
 | Evaluation size | 60 questions: 40 answerable and 20 unanswerable. |
 
-### Still open
+### Proposed in the architecture
 
-Both are to be decided in the architecture work in [#2](https://github.com/prokhorzsk/Enterprise-Knowledge-Platform/issues/2).
+These questions are answered in [architecture.md](architecture.md) as part of [#2](https://github.com/prokhorzsk/Enterprise-Knowledge-Platform/issues/2). The answers apply once both contributors approve it.
 
-| Question | Until decided |
+| Question | Proposal |
 | --- | --- |
-| Which embedding and language models will be used, and may document text leave the deployment? | Use synthetic documents only. |
-| Which authentication mechanism will be used? | It must satisfy FR-1, FR-2 and NFR-5. |
+| Which embedding and language models will be used? | A local embedding model, and a configurable Claude model chosen by evaluation ([D1](architecture.md#d1-embedding-model), [D2](architecture.md#d2-answer-model)) |
+| May document text leave the deployment? | Only the question and up to 5 chunks per answer. Use synthetic documents only until both contributors approve other data. |
+| Which authentication mechanism will be used? | Access tokens issued by the operator ([D3](architecture.md#d3-authentication)) |
