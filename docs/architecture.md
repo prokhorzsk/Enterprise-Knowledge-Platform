@@ -1,6 +1,6 @@
 # MVP Architecture
 
-**Status:** Revised after architecture review, pending approval by both contributors. Nothing described here is implemented yet.
+**Status:** Revised after architecture review, pending approval by both contributors. Only the backend foundation exists: configuration, the health check, Docker Compose and CI ([#7](https://github.com/prokhorzsk/Enterprise-Knowledge-Platform/pull/7), [#8](https://github.com/prokhorzsk/Enterprise-Knowledge-Platform/pull/8)). Everything else described here is not implemented yet.
 **Tracking issue:** [#2 Design initial architecture and data model](https://github.com/prokhorzsk/Enterprise-Knowledge-Platform/issues/2)
 
 This document explains how the MVP meets the [requirements](requirements.md) (FR, NFR and AC numbers refer to them). The schema and database roles are in [data-model.md](data-model.md), and the HTTP contract is in [api.md](api.md). [Section 10](#10-requirements-coverage) maps components to requirements.
@@ -56,23 +56,32 @@ Code modules follow the same lines: `auth`, `documents`, `ingestion`, `retrieval
 
 ## 2. Technology stack
 
-Issue [#3](https://github.com/prokhorzsk/Enterprise-Knowledge-Platform/issues/3) requires FastAPI, PostgreSQL and Docker Compose but names no versions and does not mention pgvector. The table below is a version baseline proposed for issue #3. It is not binding, and stays unchanged until both contributors agree on it in issue #3. The listed versions were current on 13 December 2026. After agreement, issue #3 pins exact versions in a lock file.
+Both contributors have agreed on this stack. The backend foundation uses it, and CI checks it on every pull request. Exact versions are pinned in `backend/uv.lock`, `backend/Dockerfile`, `compose.yaml` and `.github/workflows/ci.yml`. A change of Python, PostgreSQL or pgvector is discussed in an issue first ([CONTRIBUTING.md](../CONTRIBUTING.md)).
+
+| Area | Choice | Version | Where it is set | Reason |
+| --- | --- | --- | --- | --- |
+| Language | Python | 3.12 | `requires-python = ">=3.12,<3.13"`; image `python:3.12.16-slim-bookworm` | Supported by every library below. Receives security fixes until October 2028 |
+| Database | PostgreSQL | 17 | Image `pgvector/pgvector:0.8.7-pg17-bookworm` | At least 17 is required for `transaction_timeout` ([data model](data-model.md#database-roles)) |
+| Vectors | pgvector | 0.8.7 | Same image | Provides `vector(384)` and the cosine distance `<=>`. Exact search needs no feature of a later version ([D6](#d6-exact-vector-search)) |
+| API | FastAPI, Pydantic, pydantic-settings, Uvicorn | 0.168, 2.14, 2.16, 0.56 | `uv.lock` | FastAPI produces the API documentation. Settings come from environment variables |
+| Database driver | psycopg | 3.3 | `uv.lock` | Used by the health check today |
+| Dependencies | uv | 0.13.15 | `Dockerfile`, `ci.yml` | One lock file for development, images and CI |
+| Code checks | Ruff, mypy (strict), pytest | 0.17, 2.4, 9.2 | `uv.lock`, development group | Lint and formatting, types of `backend/app`, unit and integration tests |
+| CI | GitHub Actions | Actions pinned to commit hashes | `ci.yml` | Two required checks: code (lint, types, unit tests), and containers (images, Compose, `/health`, integration tests with pgvector) |
+| Local environment | Docker Compose | Compose v2 | `compose.yaml` | Today `db`, `api` and `test`. `migrate` and `worker` are added by the tasks that need them |
+
+The libraries below are not in `uv.lock` yet. Each is added with `uv add` by the task that first needs it, at the newest version of the listed line. All support Python 3.12 (checked on PyPI on 22 December 2026).
 
 | Area | Choice | Version line | Reason |
 | --- | --- | --- | --- |
-| Language | Python | 3.13 | Supported by every library below, and has bug fixes behind it. 3.14 and 3.15 can follow once all of them are confirmed to work |
-| Database | PostgreSQL | 18 | Mature current version. Version 19 was released only in November 2026. At least 17 is required for `transaction_timeout` |
-| Vectors | pgvector | 1.0 | Image `pgvector/pgvector:1.0.0-pg18` contains both |
-| API | FastAPI, Pydantic, Uvicorn | 0.168, 2.14, 0.56 | FastAPI is set by issue #3 and produces the API documentation |
-| Database access | SQLAlchemy Core, psycopg, Alembic | 2.1, 3.3, 1.20 | Explicit SQL for locking and vector queries; versioned migrations |
+| Database access | SQLAlchemy Core, Alembic | 2.1, 1.20 | Explicit SQL for locking and vector queries; versioned migrations |
 | PDF text | pypdfium2 | 5.15 | Uses PDFium, the PDF engine from Chromium, under a permissive licence. PyMuPDF is AGPL or commercial |
 | Embeddings | FastEmbed with `BAAI/bge-small-en-v1.5` | 0.9 | See [D1](#d1-embedding-model) |
 | Answers | `anthropic` SDK | 2.20 | Version 2 uses the Claude API version `2026-10-21`. See [D2](#d2-answer-model) |
-| Local environment | Docker Compose: `db`, `migrate`, `api`, `worker` | | One command to start |
 
 The embedding model files are built into the image at a fixed revision, so nothing is downloaded at run time.
 
-A fresh clone must start without a paid account (NFR-12, issue #3). `.env.example` therefore contains a provisional answer threshold, marked as not calibrated, and no API key. Without a key, everything except answers works, and answers return 503 `model_unavailable`.
+A fresh clone must start without a paid account (NFR-12). Today `.env.example` holds only the database, port and documentation settings. When answers are added, it also gets a provisional answer threshold, marked as not calibrated, and still no API key. Without a key, everything except answers works, and answers return 503 `model_unavailable`.
 
 ## 3. Document processing
 
@@ -174,12 +183,15 @@ worker:
   memswap_limit: 1000000000   # equal to mem_limit, so no swap
   pids_limit: 64
   restart: unless-stopped
+  read_only: true
+  volumes:
+    - /work                   # anonymous volume: one per container, for temporary files
 ```
 
 - **Why the container is the limit.** A cgroup counts the memory of all its processes together, and new processes join it automatically. Limits per process (`RLIMIT_*`) would not stop several processes that are each below the limit, and regular measurements could miss a fast increase.
 - **Why one document per container.** The limit then applies to exactly one document, and running out of memory cannot affect another one (FR-35). A separate cgroup per document inside a shared container was rejected, because containers normally cannot create cgroups without extra privileges. This adds no new service: both containers run the same worker.
 - **What happens at the limit.** The kernel kills a process in this container only. The pipeline subprocess is marked as the preferred victim (`oom_score_adj`), so the supervisor should survive. It sees the `oom_kill` counter in `memory.events` rise, stops the rest of the pipeline and records `memory_limit_exceeded`. If the supervisor is killed too, the container restarts and the document counts as interrupted, at most 3 times.
-- **Temporary files** are on a disk volume, not in memory (`tmpfs`), because `tmpfs` would use up the same 1 GB. The supervisor empties the directory before each document.
+- **Temporary files** are on a disk volume, not in memory (`tmpfs`), because `tmpfs` would use up the same 1 GB. Each container has its own anonymous volume, so one supervisor never sees the other's files. The supervisor empties it before each document. The worker therefore does not use the `/tmp` `tmpfs` that `compose.yaml` gives the API.
 - **Check at startup.** The worker reads `memory.max` and `memory.swap.max` and refuses to start if cgroup v2 is missing, the memory limit is absent or above 1 GB, or swap is allowed. A wrong deployment therefore cannot run without limits.
 - The supervisor streams files and results in parts, so its own memory does not grow with the document.
 - A memory failure is not retried, because it would happen again. The document fails with `memory_limit_exceeded`.
@@ -480,7 +492,7 @@ The request uses only features that all three models share: structured output, e
 | Error format and logging | FR-29 | NFR-7, NFR-9 | AC-9, AC-12 |
 | Settings and model interfaces | FR-16 | NFR-10, NFR-11 | AC-12 |
 | `evaluation` module: dataset, comparison, report | FR-20, FR-27, FR-28 | NFR-1, NFR-2, NFR-3, NFR-10 | AC-11, AC-12, AC-16, AC-17, AC-18 |
-| Docker Compose, migrations, README | | NFR-4, NFR-5, NFR-8, NFR-12 | AC-10, AC-12 |
+| Docker Compose, CI, migrations, README | | NFR-4, NFR-5, NFR-8, NFR-11, NFR-12 | AC-10, AC-12 |
 
 ## 11. Points to confirm in review
 
@@ -488,7 +500,6 @@ These are places where the design interprets or slightly extends the requirement
 
 | Topic | Interpretation |
 | --- | --- |
-| Versions and issue #3 | Issue #3 names no versions and no pgvector. The baseline in section 2 is a proposal and should be added to the issue |
 | Changes to the requirements | FR-26, FR-30, FR-34, FR-35, FR-38, the error table, AC-7 and AC-15 were clarified to match this design. The main points are that documents being processed count towards the queue limit, and that 3 model calls per answer cover all reasons. Both contributors must approve these changes |
 | Tenant filter (FR-3) and source check (FR-38) | FR-38 needs to recognize another tenant's chunk, which a tenant filter hides. The function `check_sources` is the only place where this is possible |
 | Status `ready` (FR-8) and re-indexing (FR-16) | Documents indexed with an old model are `ready` but not searchable. Re-indexing therefore happens while the API is stopped |
@@ -498,4 +509,6 @@ These are places where the design interprets or slightly extends the requirement
 | File size | 20 MB means 20,000,000 bytes. A TXT file within the limit then always fits the limit of 20 million characters |
 | Uncited statements | A statement without a source fails validation (stricter than FR-26, in line with FR-20) |
 | API documentation and FR-1 | The interactive documentation page cannot send a token when a browser opens it. It is off by default and enabled by a setting for local development. It shows no tenant data |
-| Miro board | The [architecture board](https://miro.com/app/board/uXjVED5vou8=/) was not accessible while this was written. Issue #2 asks for it to be reviewed, so differences must be checked |
+| Upload buffering | FastAPI writes upload parts above 1 MB to a temporary file. In `compose.yaml` the API's `/tmp` is a 64 MB `tmpfs`, which counts as memory and is smaller than 5 uploads of 20 MB. The upload task must either raise it to at least 128 MB, which then counts towards the API's memory, or move the temporary directory to a disk volume |
+| Database account of the image | `POSTGRES_USER` is created by the database image as a superuser, and it bypasses RLS. Today the health check connects with it, because no roles exist yet. It must only run the one-time setup in [data-model.md](data-model.md#database-roles); the services connect with their own roles |
+| Miro board | The [architecture board](https://miro.com/app/board/uXjVED5vou8=/) could not be read: on 22 December 2026 it still returned only a page title, without content. Issue #2 asks for it to be reviewed, so a contributor with access must compare it with this document |

@@ -3,7 +3,7 @@
 **Status:** Revised after architecture review, pending approval by both contributors.
 **Tracking issue:** [#2 Design initial architecture and data model](https://github.com/prokhorzsk/Enterprise-Knowledge-Platform/issues/2)
 
-This document defines the PostgreSQL schema, the database roles and the queries that the [architecture](architecture.md) depends on. FR, NFR and AC numbers refer to the [requirements](requirements.md). The SQL is the design reference; issue #3 and later work turn it into Alembic migrations.
+This document defines the PostgreSQL schema, the database roles and the queries that the [architecture](architecture.md) depends on. FR, NFR and AC numbers refer to the [requirements](requirements.md). The SQL is the design reference; later tasks turn it into Alembic migrations. The backend foundation from issue #3 has no migrations yet. The design targets PostgreSQL 17 with pgvector 0.8.7, the agreed versions.
 
 ## Entities
 
@@ -106,6 +106,8 @@ ALTER ROLE ekp_worker SET idle_in_transaction_session_timeout = '15s';
 ```
 
 The worker role also gets `transaction_timeout = '60s'`, a setting that exists from PostgreSQL 17. It ends a publishing transaction even if the worker is frozen.
+
+This setup runs as the account that the database image creates from `POSTGRES_USER`. That account is a superuser and bypasses RLS, so no service may use it once the roles exist. It is also the only account that can run `CREATE EXTENSION vector`, because pgvector 0.8.7 is not marked as a trusted extension. The extension is therefore created here and not by the `ekp_owner` migrations. Until then, the health check of the backend foundation connects with this account, and the integration test creates the extension only inside a transaction that it rolls back.
 
 ## Schema
 

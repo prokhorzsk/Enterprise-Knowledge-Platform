@@ -245,7 +245,7 @@ The language model is chosen by the deployment. A request cannot select it, and 
 
 ## Health
 
-`GET /health` returns 200 with `{"status": "ok"}` if the API can reach its database, and otherwise 503 with `{"status": "unavailable"}`. It does not call the Claude API and reveals no other details.
+`GET /health` returns 200 with `{"status": "ok"}` if the API can reach its database and run a query within 3 seconds, and otherwise 503 with `{"status": "unavailable"}`. It needs no token, does not call the Claude API and reveals no other details. This endpoint is already implemented.
 
 ## Errors
 
@@ -304,4 +304,4 @@ These appear in `failure.code` of a document. The upload itself succeeded, so th
 
 ## Interactive documentation
 
-FastAPI generates an OpenAPI description and an interactive page at `/docs`. A setting enables them, and they are off by default because they cannot require a token when opened in a browser (FR-1). They contain no tenant data, and requests sent from the page still need a token.
+FastAPI generates an OpenAPI description at `/openapi.json` and an interactive page at `/docs`. The setting `API_DOCS_ENABLED` enables both. They are off by default because they cannot require a token when opened in a browser (FR-1), and `.env.example` turns them on for local development. ReDoc is not served. They contain no tenant data, and requests sent from the page still need a token.
