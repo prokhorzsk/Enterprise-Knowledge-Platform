@@ -13,6 +13,7 @@ dependencies = [
 [dependency-groups]
 dev = [
     "httpx2>=2.18,<3",
+    "mypy>=2.4,<3",
     "pytest>=9.2,<10",
     "ruff>=0.17,<0.18",
 ]
@@ -27,6 +28,13 @@ pythonpath = ["."]
 # Integration tests need PostgreSQL. Run everything with: pytest -m ""
 addopts = "--strict-markers -m 'not integration'"
 markers = ["integration: needs a running PostgreSQL with pgvector"]
+
+[tool.mypy]
+files = ["app"]
+strict = true
+enable_error_code = ["ignore-without-code"]
+# Without the plugin, mypy does not know that Settings() reads its fields from the environment.
+plugins = ["pydantic.mypy"]
 
 [tool.ruff]
 target-version = "py312"
