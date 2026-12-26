@@ -36,8 +36,8 @@ Keep a pull request to one issue. Never include credentials or real documents: t
 
 | Check | What it proves |
 | --- | --- |
-| **Lint, types and unit tests** | `uv.lock` matches `pyproject.toml` and installs, Ruff finds no problems, the code is formatted, mypy finds no type errors in `backend/app`, and the unit tests pass |
-| **Containers and integration tests** | The images build, PostgreSQL with pgvector and the API start with Docker Compose, `/health` returns `{"status":"ok"}`, and all tests pass against the real database |
+| **Lint, types and unit tests** | `uv.lock` matches `pyproject.toml` and installs, Ruff finds no problems, the code is formatted, mypy finds no type errors in `backend/app` and `backend/migrations`, and the unit tests pass, including checks of the migration scripts |
+| **Containers and integration tests** | The images build, PostgreSQL with pgvector starts, the migrations run twice and end at the only head, the API starts with Docker Compose, `/health` returns `{"status":"ok"}`, and all tests pass against the real database |
 
 Pushing to a pull request cancels its previous run. Runs on `main` are never cancelled.
 
@@ -51,15 +51,29 @@ Do not skip, disable or weaken a failing test to make CI pass. If the test itsel
 
 ### Type checking
 
-mypy checks `backend/app` in strict mode. Fix the types instead of silencing the check:
+mypy checks `backend/app` and `backend/migrations` in strict mode. Fix the types instead of silencing the check:
 
 - Do not set `ignore_missing_imports` for the whole project. If a library has no types, look for a stub package first. Otherwise add an override for that module only.
 - Do not use `Any` to avoid an error.
 - Use `# type: ignore[code]` only if the tool or a library is wrong. Name the error code and explain the reason in a comment. mypy rejects ignores that have no code or are no longer needed.
 
+### Database migrations
+
+Migrations are written by hand with SQLAlchemy Core or SQL; there are no ORM models to generate them from. In `backend/`:
+
+```bash
+uv run alembic revision --rev-id 0002 -m "add tenants"
+```
+
+- Number revisions in order: `0002`, `0003`, and so on. Keep the history linear, with one head.
+- Implement `downgrade()` as well. CI runs upgrade, downgrade and upgrade again.
+- Each revision runs in its own transaction. A failed revision is rolled back completely.
+- Migrations run as `ekp_owner`, which owns every table. Grant the service roles what they need in the same revision, following [data-model.md](docs/data-model.md).
+- Never edit a revision that is already on `main`. Add a new one instead.
+
 ### Secrets
 
-CI needs no repository secrets. It creates a random database password for each run, and removes it from the log before uploading. Do not add steps that print environment variables or the output of `docker inspect` or `docker compose config`.
+CI needs no repository secrets. It creates random database passwords for each run, with characters that need escaping in SQL, URLs and shells, and removes them from the log before uploading, including in escaped form. Do not add steps that print environment variables or the output of `docker inspect` or `docker compose config`.
 
 ### Updating versions
 

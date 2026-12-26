@@ -20,7 +20,9 @@ RUN uv sync --locked --no-cache
 FROM base AS test
 COPY --from=test-builder /opt/venv /opt/venv
 COPY pyproject.toml ./
+COPY alembic.ini ./
 COPY app ./app
+COPY migrations ./migrations
 COPY tests ./tests
 USER 10001:10001
 CMD ["pytest", "-m", "", "-p", "no:cacheprovider"]
@@ -28,6 +30,8 @@ CMD ["pytest", "-m", "", "-p", "no:cacheprovider"]
 FROM base AS runtime
 COPY --from=builder /opt/venv /opt/venv
 COPY app ./app
+COPY alembic.ini ./
+COPY migrations ./migrations
 USER 10001:10001
 EXPOSE 8000
 CMD ["uvicorn", "--factory", "app.main:create_app", "--host", "0.0.0.0", "--port", "8000"]

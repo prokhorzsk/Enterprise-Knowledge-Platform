@@ -64,17 +64,17 @@ Both contributors have agreed on this stack. The backend foundation uses it, and
 | Database | PostgreSQL | 17 | Image `pgvector/pgvector:0.8.7-pg17-bookworm` | At least 17 is required for `transaction_timeout` ([data model](data-model.md#database-roles)) |
 | Vectors | pgvector | 0.8.7 | Same image | Provides `vector(384)` and the cosine distance `<=>`. Exact search needs no feature of a later version ([D6](#d6-exact-vector-search)) |
 | API | FastAPI, Pydantic, pydantic-settings, Uvicorn | 0.168, 2.14, 2.16, 0.56 | `uv.lock` | FastAPI produces the API documentation. Settings come from environment variables |
-| Database driver | psycopg | 3.3 | `uv.lock` | Used by the health check today |
+| Database driver | psycopg | 3.3 | `uv.lock` | Driver used by SQLAlchemy |
+| Database access | SQLAlchemy Core, Alembic | 2.1, 1.20 | `uv.lock` | Explicit SQL for locking and vector queries; versioned migrations |
 | Dependencies | uv | 0.13.15 | `Dockerfile`, `ci.yml` | One lock file for development, images and CI |
 | Code checks | Ruff, mypy (strict), pytest | 0.17, 2.4, 9.2 | `uv.lock`, development group | Lint and formatting, types of `backend/app`, unit and integration tests |
 | CI | GitHub Actions | Actions pinned to commit hashes | `ci.yml` | Two required checks: code (lint, types, unit tests), and containers (images, Compose, `/health`, integration tests with pgvector) |
-| Local environment | Docker Compose | Compose v2 | `compose.yaml` | Today `db`, `api` and `test`. `migrate` and `worker` are added by the tasks that need them |
+| Local environment | Docker Compose | Compose v2 | `compose.yaml` | Today `db`, `migrate`, `api` and `test`. `worker` is added by the task that needs it |
 
 The libraries below are not in `uv.lock` yet. Each is added with `uv add` by the task that first needs it, at the newest version of the listed line. All support Python 3.12 (checked on PyPI on 22 December 2026).
 
 | Area | Choice | Version line | Reason |
 | --- | --- | --- | --- |
-| Database access | SQLAlchemy Core, Alembic | 2.1, 1.20 | Explicit SQL for locking and vector queries; versioned migrations |
 | PDF text | pypdfium2 | 5.15 | Uses PDFium, the PDF engine from Chromium, under a permissive licence. PyMuPDF is AGPL or commercial |
 | Embeddings | FastEmbed with `BAAI/bge-small-en-v1.5` | 0.9 | See [D1](#d1-embedding-model) |
 | Answers | `anthropic` SDK | 2.20 | Version 2 uses the Claude API version `2026-10-21`. See [D2](#d2-answer-model) |
@@ -510,5 +510,5 @@ These are places where the design interprets or slightly extends the requirement
 | Uncited statements | A statement without a source fails validation (stricter than FR-26, in line with FR-20) |
 | API documentation and FR-1 | The interactive documentation page cannot send a token when a browser opens it. It is off by default and enabled by a setting for local development. It shows no tenant data |
 | Upload buffering | FastAPI writes upload parts above 1 MB to a temporary file. In `compose.yaml` the API's `/tmp` is a 64 MB `tmpfs`, which counts as memory and is smaller than 5 uploads of 20 MB. The upload task must either raise it to at least 128 MB, which then counts towards the API's memory, or move the temporary directory to a disk volume |
-| Database account of the image | `POSTGRES_USER` is created by the database image as a superuser, and it bypasses RLS. Today the health check connects with it, because no roles exist yet. It must only run the one-time setup in [data-model.md](data-model.md#database-roles); the services connect with their own roles |
+| Database account of the image | `POSTGRES_USER` is created by the database image as a superuser, and it bypasses RLS. Only the one-time setup in `db/init/10-roles.sh` uses it; the API connects as `ekp_api` and the migrations as `ekp_owner`. It must only run the one-time setup in [data-model.md](data-model.md#database-roles); the services connect with their own roles |
 | Miro board | The [architecture board](https://miro.com/app/board/uXjVED5vou8=/) could not be read: on 22 December 2026 it still returned only a page title, without content. Issue #2 asks for it to be reviewed, so a contributor with access must compare it with this document |

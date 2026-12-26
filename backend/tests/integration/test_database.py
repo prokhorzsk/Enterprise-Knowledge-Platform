@@ -1,10 +1,9 @@
 """Checks against the real database named by the POSTGRES_* variables."""
 
-import psycopg
 import pytest
 from fastapi.testclient import TestClient
+from sqlalchemy import Engine, text
 
-from app.config import Settings
 from app.main import create_app
 
 pytestmark = pytest.mark.integration
@@ -18,25 +17,20 @@ def test_health_is_ok_with_real_database() -> None:
 
 
 def test_health_is_unavailable_with_wrong_password(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setenv("POSTGRES_PASSWORD", "definitely-wrong")
+    monkeypatch.setenv("API_DATABASE_PASSWORD", "definitely-wrong")
 
     response = TestClient(create_app()).get("/health")
 
     assert response.status_code == 503
 
 
-def test_pgvector_works() -> None:
-    settings = Settings()
-    with psycopg.connect(
-        host=settings.postgres_host,
-        port=settings.postgres_port,
-        dbname=settings.postgres_db,
-        user=settings.postgres_user,
-        password=settings.postgres_password.get_secret_value(),
-    ) as connection:
-        # Rolled back: enabling the extension for good is the job of the migrations.
-        with connection.transaction(force_rollback=True):
-            connection.execute("CREATE EXTENSION IF NOT EXISTS vector")
-            row = connection.execute("SELECT '[1,0]'::vector <=> '[0,1]'::vector").fetchone()
+def test_pgvector_works(api_engine: Engine) -> None:
+    # The one-time setup installs the extension; the API role cannot.
+    with api_engine.connect() as connection:
+        version = connection.execute(
+            text("SELECT extversion FROM pg_extension WHERE extname = 'vector'")
+        ).scalar_one()
+        distance = connection.execute(text("SELECT '[1,0]'::vector <=> '[0,1]'::vector")).scalar()
 
-    assert row == (1.0,)
+    assert version == "0.8.7"
+    assert distance == 1.0

@@ -16,17 +16,19 @@ The MVP will focus on PDF and text ingestion, tenant-aware retrieval, source-gro
 
 ## Local setup
 
-The backend currently contains only its foundation: the application skeleton, configuration and a health check.
+The backend currently contains only its foundation: the application skeleton, configuration, database access with SQLAlchemy, migrations with Alembic, and a health check.
 
 ### Run with Docker
 
 Requires Docker with Compose v2.
 
 ```bash
-cp .env.example .env
+cp .env.example .env               # then replace the passwords in .env
 docker compose up --build --detach --wait
 curl http://127.0.0.1:8000/health
 ```
+
+Compose starts the services in order: `db`, then `migrate`, which applies the database migrations and exits, then `api`. The API does not start if a migration fails; `docker compose logs migrate` shows why.
 
 The last command prints `{"status":"ok"}`. If the API cannot reach the database, the response is 503 with `{"status":"unavailable"}`. The interactive API documentation is at <http://127.0.0.1:8000/docs>.
 
@@ -35,8 +37,22 @@ If a port is already in use, change `API_PORT` or `POSTGRES_PORT` in `.env`. Bot
 ```bash
 docker compose logs --follow api   # show the API log
 docker compose down                # stop and keep the data
-docker compose down --volumes      # stop and delete the data
 ```
+
+> **Warning:** `docker compose down --volumes` deletes the database volume and every row in PostgreSQL, with no way back. It is never needed to update the project.
+
+### Updating an existing database
+
+PostgreSQL creates the roles `ekp_owner` and `ekp_api` only when it starts with an empty volume. A volume created before the migrations were added has no such roles. Add them without losing data:
+
+```bash
+# Add API_DATABASE_* and MIGRATION_DATABASE_* from .env.example to your .env first.
+docker compose up --detach --wait db                                  # apply the new settings
+docker compose exec db bash /docker-entrypoint-initdb.d/10-roles.sh   # create or update the roles
+docker compose up --build --detach --wait                             # migrate and start
+```
+
+The setup script is safe to run again. Run it also after changing `API_DATABASE_PASSWORD` or `MIGRATION_DATABASE_PASSWORD` in `.env`: it sets the new passwords. Changing `POSTGRES_PASSWORD` in `.env` has no effect on an existing volume.
 
 ### Run the tests
 
@@ -61,6 +77,7 @@ docker compose stop api            # free the API port if the container is runni
 docker compose up --detach --wait db
 cd backend
 uv sync
+uv run --env-file ../.env alembic upgrade head
 uv run --env-file ../.env uvicorn --factory app.main:create_app --reload
 ```
 
@@ -70,14 +87,25 @@ In `backend/`:
 uv run pytest                              # fast tests, no database
 uv run --env-file ../.env pytest -m ""     # all tests
 uv run ruff check . && uv run ruff format --check .
-uv run mypy                                # strict type check of app/
+uv run mypy                                # strict type check of app/ and migrations/
+uv run --env-file ../.env alembic current  # revision of the database
 ```
 
 Dependencies are declared in `backend/pyproject.toml`, and `backend/uv.lock` pins their exact versions. Change them with `uv add` or `uv remove`, and commit both files.
 
 ### Configuration
 
-Settings come from environment variables. [.env.example](.env.example) lists them all. The API does not start if `POSTGRES_DB`, `POSTGRES_USER` or `POSTGRES_PASSWORD` is missing.
+Settings come from environment variables. [.env.example](.env.example) lists them all.
+
+| Variables | Used by | Purpose |
+| --- | --- | --- |
+| `POSTGRES_HOST`, `POSTGRES_PORT`, `POSTGRES_DB` | API, migrations | Where the database is |
+| `API_DATABASE_USER`, `API_DATABASE_PASSWORD` | API | Role `ekp_api` |
+| `MIGRATION_DATABASE_USER`, `MIGRATION_DATABASE_PASSWORD` | Migrations | Role `ekp_owner`, which owns the schema |
+| `POSTGRES_USER`, `POSTGRES_PASSWORD` | Database container only | Superuser for the one-time setup in `db/init/`; the API and migrations never receive it |
+| `DATABASE_POOL_SIZE`, `DATABASE_MAX_OVERFLOW` | API | Connection pool, 5 + 5 by default and at most 10 together |
+
+The API does not start if `POSTGRES_DB` or `API_DATABASE_PASSWORD` is missing, and the migrations do not run without `MIGRATION_DATABASE_PASSWORD`. Passwords may contain any character except a single quote; put a password in single quotes in `.env` if it contains `$`, `#` or spaces.
 
 ### Structure
 
@@ -86,11 +114,14 @@ backend/
   app/
     main.py        application factory
     config.py      settings from the environment
-    database.py    PostgreSQL connectivity
+    db.py          SQLAlchemy engine and transactions
     api/           HTTP endpoints
+  migrations/      Alembic migrations; versions/ holds the revisions
+  alembic.ini      Alembic configuration, without credentials
   tests/           fast tests; integration/ needs PostgreSQL
   Dockerfile       runtime and test images
-compose.yaml       database, API and test runner
+db/init/           one-time database setup: roles and pgvector
+compose.yaml       database, migrations, API and test runner
 ```
 
 ## Development workflow

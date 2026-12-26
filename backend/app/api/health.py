@@ -4,9 +4,10 @@ from typing import Annotated, Literal
 
 from fastapi import APIRouter, Depends, Response, status
 from pydantic import BaseModel
+from sqlalchemy import Engine
 
-from app.config import Settings, get_settings
-from app.database import is_database_available
+from app.db import is_database_available
+from app.dependencies import get_engine
 
 router = APIRouter(tags=["health"])
 
@@ -24,10 +25,9 @@ class HealthResponse(BaseModel):
         }
     },
 )
-async def health(
-    response: Response, settings: Annotated[Settings, Depends(get_settings)]
-) -> HealthResponse:
-    if await is_database_available(settings):
+def health(response: Response, engine: Annotated[Engine, Depends(get_engine)]) -> HealthResponse:
+    # A `def` endpoint: FastAPI runs it in a thread, so the database call does not block.
+    if is_database_available(engine):
         return HealthResponse(status="ok")
     response.status_code = status.HTTP_503_SERVICE_UNAVAILABLE
     return HealthResponse(status="unavailable")
