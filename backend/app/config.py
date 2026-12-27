@@ -11,8 +11,11 @@ from typing import Self
 from pydantic import Field, SecretStr, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
-# The API's share of PostgreSQL connections, set in docs/data-model.md.
+# The API's share of PostgreSQL connections, set in docs/data-model.md. The health check
+# uses one connection of its own, outside the pool, so the pool gets the rest.
 MAX_API_CONNECTIONS = 10
+HEALTH_CHECK_CONNECTIONS = 1
+MAX_POOL_CONNECTIONS = MAX_API_CONNECTIONS - HEALTH_CHECK_CONNECTIONS
 
 
 class DatabaseLocation(BaseSettings):
@@ -31,7 +34,7 @@ class Settings(DatabaseLocation):
     api_database_password: SecretStr = Field(min_length=1)
 
     database_pool_size: int = Field(default=5, ge=1)
-    database_max_overflow: int = Field(default=5, ge=0)
+    database_max_overflow: int = Field(default=4, ge=0)
     # Seconds to wait for a free pooled connection, and for a new connection to open.
     database_pool_timeout: float = Field(default=3, gt=0)
     database_connect_timeout: int = Field(default=3, ge=2)  # libpq ignores values below 2
@@ -41,10 +44,11 @@ class Settings(DatabaseLocation):
 
     @model_validator(mode="after")
     def check_connection_limit(self) -> Self:
-        if self.database_pool_size + self.database_max_overflow > MAX_API_CONNECTIONS:
+        if self.database_pool_size + self.database_max_overflow > MAX_POOL_CONNECTIONS:
             raise ValueError(
                 "DATABASE_POOL_SIZE + DATABASE_MAX_OVERFLOW must not exceed "
-                f"{MAX_API_CONNECTIONS} connections"
+                f"{MAX_POOL_CONNECTIONS} connections: the API may use {MAX_API_CONNECTIONS}, "
+                f"and the health check needs {HEALTH_CHECK_CONNECTIONS}"
             )
         return self
 
@@ -55,6 +59,8 @@ class MigrationSettings(DatabaseLocation):
     migration_database_user: str = Field(default="ekp_owner", min_length=1)
     migration_database_password: SecretStr = Field(min_length=1)
     database_connect_timeout: int = Field(default=10, ge=2)
+    # How long a migration run waits for another one to finish before it gives up.
+    migration_lock_wait_seconds: int = Field(default=60, ge=1, le=3600)
 
 
 @lru_cache

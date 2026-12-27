@@ -1,5 +1,6 @@
 """ASGI entry point. Run with: uvicorn --factory app.main:create_app"""
 
+import asyncio
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 
@@ -33,6 +34,8 @@ def create_app() -> FastAPI:
         lifespan=lifespan,
     )
     app.state.engine = engine
+    # One per process: the health check has one connection of the API's 10 (data-model.md).
+    app.state.health_check_lock = asyncio.Lock()
     for router in ROUTERS:
         app.include_router(router)
     return app

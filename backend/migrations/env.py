@@ -15,7 +15,6 @@ from app.db import create_migration_engine
 
 # Any fixed number works, as long as no other code uses it for an advisory lock.
 MIGRATION_LOCK_ID = 7_391_006_201
-LOCK_WAIT = "60s"  # how long a second migration run waits for the first one
 LOCK_TIMEOUT = "10s"  # how long a migration waits for a table lock held by a service
 
 logger = logging.getLogger("alembic.env")
@@ -26,10 +25,11 @@ if config.config_file_name is not None:
     fileConfig(config.config_file_name, disable_existing_loggers=False)
 
 
-def run_migrations(connection: Connection) -> None:
+def run_migrations(connection: Connection, lock_wait_seconds: int) -> None:
     # A session lock: it outlives the transaction of each migration. Two runs at the same
     # time, for example two `migrate` containers, therefore apply migrations one by one.
-    connection.execute(text(f"SET lock_timeout = '{LOCK_WAIT}'"))
+    # lock_timeout also limits the wait for an advisory lock. The value is a validated int.
+    connection.execute(text(f"SET lock_timeout = '{lock_wait_seconds}s'"))
     connection.execute(text("SELECT pg_advisory_lock(:id)"), {"id": MIGRATION_LOCK_ID})
     connection.commit()
     try:
@@ -52,10 +52,19 @@ def run_migrations(connection: Connection) -> None:
 
 
 def run_migrations_online() -> None:
-    engine = create_migration_engine(MigrationSettings())
+    settings = MigrationSettings()
+    # A caller may pass its own connection, as the integration tests do with one they
+    # have checked to be to the test database. Then no other connection is opened.
+    given = config.attributes.get("connection")
+    if given is not None:
+        if not isinstance(given, Connection):
+            raise TypeError("config.attributes['connection'] must be a SQLAlchemy Connection")
+        run_migrations(given, settings.migration_lock_wait_seconds)
+        return
+    engine = create_migration_engine(settings)
     try:
         with engine.connect() as connection:
-            run_migrations(connection)
+            run_migrations(connection, settings.migration_lock_wait_seconds)
     finally:
         engine.dispose()
 

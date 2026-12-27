@@ -1,14 +1,17 @@
+import asyncio
 import inspect
-from collections.abc import Callable
-from typing import Any
+from collections.abc import Callable, Iterable
+from typing import Annotated, Any
 
 import pytest
+from fastapi import APIRouter, Depends
 from fastapi.dependencies.models import Dependant
 from fastapi.routing import APIRoute
 from fastapi.testclient import TestClient
 from sqlalchemy import Engine
 
 from app.api import health
+from app.config import Settings
 from app.dependencies import get_engine
 from app.main import ROUTERS, create_app
 
@@ -16,10 +19,11 @@ pytestmark = pytest.mark.usefixtures("fake_environment")
 
 
 def test_health_is_ok_when_database_answers(monkeypatch: pytest.MonkeyPatch) -> None:
-    def available(_: Engine) -> bool:
+    async def reachable(_: Settings, lock: asyncio.Lock) -> bool:
+        assert isinstance(lock, asyncio.Lock)
         return True
 
-    monkeypatch.setattr(health, "is_database_available", available)
+    monkeypatch.setattr(health, "is_database_reachable", reachable)
 
     response = TestClient(create_app()).get("/health")
 
@@ -56,19 +60,41 @@ def _calls(dependant: Dependant) -> list[Callable[..., Any]]:
     return calls
 
 
-def test_database_is_never_used_from_async_code() -> None:
+def _async_routes_using_engine(routers: Iterable[APIRouter]) -> list[str]:
+    """Paths of routes that reach the synchronous engine from `async def` code."""
+    found = []
+    for router in routers:
+        for route in router.routes:
+            if not isinstance(route, APIRoute):
+                continue
+            calls = _calls(route.dependant)
+            if get_engine in calls and any(inspect.iscoroutinefunction(c) for c in calls):
+                found.append(route.path)
+    return found
+
+
+def test_database_engine_is_never_used_from_async_code() -> None:
     """A blocking database call inside `async def` would stop the whole event loop."""
-    routes = [route for router in ROUTERS for route in router.routes if isinstance(route, APIRoute)]
-    checked = 0
+    assert _async_routes_using_engine(ROUTERS) == []
 
-    for route in routes:
-        calls = _calls(route.dependant)
-        if get_engine in calls:
-            checked += 1
-            async_calls = [call for call in calls if inspect.iscoroutinefunction(call)]
-            assert async_calls == [], f"{route.path} uses the database from async code"
 
-    assert checked > 0, "no route uses the database, so the check proves nothing"
+def test_engine_check_detects_async_use() -> None:
+    """The check above must fail for an async route that uses the engine."""
+    router = APIRouter()
+
+    @router.get("/async")
+    async def uses_engine_from_async(engine: Annotated[Engine, Depends(get_engine)]) -> None:
+        pass
+
+    @router.get("/sync")
+    def uses_engine_from_thread(engine: Annotated[Engine, Depends(get_engine)]) -> None:
+        pass
+
+    @router.get("/no-engine")
+    async def does_not_use_engine() -> None:
+        pass
+
+    assert _async_routes_using_engine([router]) == ["/async"]
 
 
 def test_engine_is_closed_when_app_stops(monkeypatch: pytest.MonkeyPatch) -> None:

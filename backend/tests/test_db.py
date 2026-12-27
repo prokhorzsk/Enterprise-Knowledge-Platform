@@ -1,11 +1,9 @@
-import logging
-
 import pytest
 from sqlalchemy import Engine, create_engine, text
 from sqlalchemy.pool import NullPool, QueuePool
 
 from app.config import MigrationSettings, Settings
-from app.db import create_api_engine, create_migration_engine, is_database_available, transaction
+from app.db import create_api_engine, create_migration_engine, transaction
 
 pytestmark = pytest.mark.usefixtures("fake_environment")
 
@@ -51,18 +49,6 @@ def test_password_with_special_characters_reaches_driver_unchanged(
     assert connect_kwargs["password"] == TRICKY_PASSWORD
     assert TRICKY_PASSWORD not in str(engine.url)
     assert TRICKY_PASSWORD not in repr(engine)
-
-
-def test_unavailable_database_is_reported_without_details(
-    caplog: pytest.LogCaptureFixture,
-) -> None:
-    engine = create_api_engine(Settings())
-
-    with caplog.at_level(logging.WARNING):
-        assert is_database_available(engine) is False
-
-    assert caplog.messages == ["Database check failed: OperationalError"]
-    assert "api-secret" not in caplog.text
 
 
 def _memory_engine() -> Engine:

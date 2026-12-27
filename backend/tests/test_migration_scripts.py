@@ -6,6 +6,7 @@ import re
 from pathlib import Path
 
 import pytest
+from alembic import command
 from alembic.config import Config
 from alembic.script import ScriptDirectory
 
@@ -56,3 +57,40 @@ def test_migrations_read_only_migration_credentials() -> None:
     assert "MigrationSettings()" in env
     assert "get_settings" not in env
     assert "Settings()" not in env.replace("MigrationSettings()", "")
+
+
+def test_offline_migrations_are_refused(capsys: pytest.CaptureFixture[str]) -> None:
+    with pytest.raises(SystemExit, match="Offline migrations"):
+        command.upgrade(Config(BACKEND / "alembic.ini"), "head", sql=True)
+
+    output = capsys.readouterr()
+    assert "postgresql" not in (output.out + output.err).lower()
+
+
+def test_migration_lock_wait_is_configurable(monkeypatch: pytest.MonkeyPatch) -> None:
+    from pydantic import ValidationError
+
+    from app.config import MigrationSettings
+
+    monkeypatch.setenv("POSTGRES_DB", "test")
+    monkeypatch.setenv("MIGRATION_DATABASE_PASSWORD", "owner-secret")
+    assert MigrationSettings().migration_lock_wait_seconds == 60
+
+    monkeypatch.setenv("MIGRATION_LOCK_WAIT_SECONDS", "2")
+    assert MigrationSettings().migration_lock_wait_seconds == 2
+
+    # Only whole seconds reach SQL in env.py.
+    monkeypatch.setenv("MIGRATION_LOCK_WAIT_SECONDS", "1s'; DROP TABLE x; --")
+    with pytest.raises(ValidationError):
+        MigrationSettings()
+
+
+@pytest.mark.usefixtures("fake_environment")
+def test_given_connection_must_be_a_connection() -> None:
+    # env.py migrates on a connection given in attributes; anything else is refused
+    # before a connection of its own could be opened.
+    config = Config(BACKEND / "alembic.ini")
+    config.attributes["connection"] = "postgresql://somewhere"
+
+    with pytest.raises(TypeError, match="must be a SQLAlchemy Connection"):
+        command.upgrade(config, "head")

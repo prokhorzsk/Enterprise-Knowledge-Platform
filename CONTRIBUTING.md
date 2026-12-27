@@ -37,7 +37,7 @@ Keep a pull request to one issue. Never include credentials or real documents: t
 | Check | What it proves |
 | --- | --- |
 | **Lint, types and unit tests** | `uv.lock` matches `pyproject.toml` and installs, Ruff finds no problems, the code is formatted, mypy finds no type errors in `backend/app` and `backend/migrations`, and the unit tests pass, including checks of the migration scripts |
-| **Containers and integration tests** | The images build, PostgreSQL with pgvector starts, the migrations run twice and end at the only head, the API starts with Docker Compose, `/health` returns `{"status":"ok"}`, and all tests pass against the real database |
+| **Containers and integration tests** | The images build, PostgreSQL with pgvector starts, the migrations run twice and end at the only head, the API starts with Docker Compose, `/health` returns `{"status":"ok"}`, all tests pass against the separate test database, and afterwards the application database is still at the head and the API still answers |
 
 Pushing to a pull request cancels its previous run. Runs on `main` are never cancelled.
 
@@ -70,6 +70,10 @@ uv run alembic revision --rev-id 0002 -m "add tenants"
 - Each revision runs in its own transaction. A failed revision is rolled back completely.
 - Migrations run as `ekp_owner`, which owns every table. Grant the service roles what they need in the same revision, following [data-model.md](docs/data-model.md).
 - Never edit a revision that is already on `main`. Add a new one instead.
+
+### Integration tests
+
+Integration tests run against `TEST_POSTGRES_DB`, never against `POSTGRES_DB`. A session fixture points the application, Alembic and its subprocesses at the test database, after checking that it is configured, differs from the application database, ends with `_test`, and is marked by `db/init/10-roles.sh`. Tests that downgrade migrations check the mark again just before. Do not bypass these checks, and do not connect to the application database from a test except to read it.
 
 ### Secrets
 

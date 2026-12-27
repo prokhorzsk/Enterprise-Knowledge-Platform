@@ -28,7 +28,8 @@ package = false
 testpaths = ["tests"]
 pythonpath = ["."]
 # Integration tests need PostgreSQL. Run everything with: pytest -m ""
-addopts = "--strict-markers -m 'not integration'"
+# --tb=short: long tracebacks print function arguments, which can hold passwords.
+addopts = "--strict-markers --tb=short -m 'not integration'"
 markers = ["integration: needs a running PostgreSQL with pgvector"]
 
 [tool.mypy]

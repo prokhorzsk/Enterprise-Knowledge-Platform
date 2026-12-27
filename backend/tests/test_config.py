@@ -1,7 +1,7 @@
 import pytest
 from pydantic import ValidationError
 
-from app.config import MAX_API_CONNECTIONS, MigrationSettings, Settings
+from app.config import MAX_API_CONNECTIONS, MAX_POOL_CONNECTIONS, MigrationSettings, Settings
 from app.main import create_app
 
 pytestmark = pytest.mark.usefixtures("fake_environment")
@@ -76,7 +76,7 @@ def test_startup_error_does_not_reveal_password(monkeypatch: pytest.MonkeyPatch)
 
 
 @pytest.mark.parametrize(
-    ("pool_size", "max_overflow"), [(MAX_API_CONNECTIONS, 0), (5, 5), (1, 9), (1, 0)]
+    ("pool_size", "max_overflow"), [(MAX_POOL_CONNECTIONS, 0), (5, 4), (1, 8), (1, 0)]
 )
 def test_pool_within_connection_limit_is_accepted(
     monkeypatch: pytest.MonkeyPatch, pool_size: int, max_overflow: int
@@ -86,21 +86,22 @@ def test_pool_within_connection_limit_is_accepted(
 
     settings = Settings()
 
-    assert settings.database_pool_size + settings.database_max_overflow <= MAX_API_CONNECTIONS
+    assert settings.database_pool_size + settings.database_max_overflow <= MAX_POOL_CONNECTIONS
 
 
-@pytest.mark.parametrize(("pool_size", "max_overflow"), [(11, 0), (6, 5), (1, 10)])
+@pytest.mark.parametrize(("pool_size", "max_overflow"), [(10, 0), (5, 5), (1, 9), (11, 0)])
 def test_pool_above_connection_limit_is_rejected(
     monkeypatch: pytest.MonkeyPatch, pool_size: int, max_overflow: int
 ) -> None:
     monkeypatch.setenv("DATABASE_POOL_SIZE", str(pool_size))
     monkeypatch.setenv("DATABASE_MAX_OVERFLOW", str(max_overflow))
 
-    with pytest.raises(ValidationError, match="must not exceed 10 connections"):
+    with pytest.raises(ValidationError, match="must not exceed 9 connections"):
         Settings()
 
 
-def test_default_pool_uses_at_most_ten_connections() -> None:
+def test_pool_and_health_check_use_at_most_ten_connections() -> None:
     settings = Settings()
 
-    assert settings.database_pool_size + settings.database_max_overflow <= 10
+    assert MAX_API_CONNECTIONS == 10
+    assert settings.database_pool_size + settings.database_max_overflow + 1 <= MAX_API_CONNECTIONS

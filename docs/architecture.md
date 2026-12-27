@@ -67,7 +67,7 @@ Both contributors have agreed on this stack. The backend foundation uses it, and
 | Database driver | psycopg | 3.3 | `uv.lock` | Driver used by SQLAlchemy |
 | Database access | SQLAlchemy Core, Alembic | 2.1, 1.20 | `uv.lock` | Explicit SQL for locking and vector queries; versioned migrations |
 | Dependencies | uv | 0.13.15 | `Dockerfile`, `ci.yml` | One lock file for development, images and CI |
-| Code checks | Ruff, mypy (strict), pytest | 0.17, 2.4, 9.2 | `uv.lock`, development group | Lint and formatting, types of `backend/app`, unit and integration tests |
+| Code checks | Ruff, mypy (strict), pytest | 0.17, 2.4, 9.2 | `uv.lock`, development group | Lint and formatting, types of `backend/app` and `backend/migrations`, unit and integration tests |
 | CI | GitHub Actions | Actions pinned to commit hashes | `ci.yml` | Two required checks: code (lint, types, unit tests), and containers (images, Compose, `/health`, integration tests with pgvector) |
 | Local environment | Docker Compose | Compose v2 | `compose.yaml` | Today `db`, `migrate`, `api` and `test`. `worker` is added by the task that needs it |
 
@@ -510,5 +510,5 @@ These are places where the design interprets or slightly extends the requirement
 | Uncited statements | A statement without a source fails validation (stricter than FR-26, in line with FR-20) |
 | API documentation and FR-1 | The interactive documentation page cannot send a token when a browser opens it. It is off by default and enabled by a setting for local development. It shows no tenant data |
 | Upload buffering | FastAPI writes upload parts above 1 MB to a temporary file. In `compose.yaml` the API's `/tmp` is a 64 MB `tmpfs`, which counts as memory and is smaller than 5 uploads of 20 MB. The upload task must either raise it to at least 128 MB, which then counts towards the API's memory, or move the temporary directory to a disk volume |
-| Database account of the image | `POSTGRES_USER` is created by the database image as a superuser, and it bypasses RLS. Only the one-time setup in `db/init/10-roles.sh` uses it; the API connects as `ekp_api` and the migrations as `ekp_owner`. It must only run the one-time setup in [data-model.md](data-model.md#database-roles); the services connect with their own roles |
+| Database account of the image | `POSTGRES_USER` is created by the database image as a superuser, and it bypasses RLS. It is used only for the one-time setup in `db/init/10-roles.sh` ([data-model.md](data-model.md#database-roles)). The services never receive its credentials: the API connects as `ekp_api` and the migrations as `ekp_owner` |
 | Miro board | The [architecture board](https://miro.com/app/board/uXjVED5vou8=/) could not be read: on 22 December 2026 it still returned only a page title, without content. Issue #2 asks for it to be reviewed, so a contributor with access must compare it with this document |

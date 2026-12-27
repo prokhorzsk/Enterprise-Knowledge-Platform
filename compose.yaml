@@ -31,8 +31,9 @@ services:
       POSTGRES_DB: ${POSTGRES_DB:?copy .env.example to .env}
       POSTGRES_USER: ${POSTGRES_USER:?copy .env.example to .env}
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?copy .env.example to .env}
-      # Read by db/init/10-roles.sh to create the roles.
+      # Read by db/init/10-roles.sh to create the roles and the test database.
       <<: [*api-credentials, *migration-credentials]
+      TEST_POSTGRES_DB: ${TEST_POSTGRES_DB:-}
     ports:
       - "127.0.0.1:${POSTGRES_PORT:-5433}:5432"
     volumes:
@@ -87,7 +88,9 @@ services:
       start_period: 10s
 
   # Runs only on request: docker compose run --rm --build test
-  # The tests check both roles, so this service has both sets of credentials.
+  # The tests check both roles, so this service has both sets of credentials. They run
+  # against TEST_POSTGRES_DB and migrate it themselves; POSTGRES_DB is passed only so
+  # that they can refuse to touch it (backend/tests/database_guard.py).
   test:
     <<: *hardening
     profiles: [test]
@@ -96,11 +99,10 @@ services:
       target: test
     environment:
       <<: [*database-location, *api-credentials, *migration-credentials]
+      TEST_POSTGRES_DB: ${TEST_POSTGRES_DB:-}
     depends_on:
       db:
         condition: service_healthy
-      migrate:
-        condition: service_completed_successfully
 
 volumes:
   db-data:

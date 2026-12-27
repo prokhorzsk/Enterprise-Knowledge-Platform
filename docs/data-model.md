@@ -523,7 +523,7 @@ A pooled connection serves many tenants in turn, so a tenant setting must never 
 - The API and worker each have their own pool with their own role. They never switch roles with `SET ROLE`.
 - No pooled connection is held during a model call.
 
-Each process uses SQLAlchemy's built-in pool, with at most 10 connections for the API and 5 for the worker. A separate pooler is not needed in the MVP. The design would also work with one that assigns connections per transaction, because it uses only transaction-local settings and locks.
+Each process uses SQLAlchemy's built-in pool, with at most 10 connections for the API and 5 for the worker. One of the API's 10 is used by the health check, which opens its own connection outside the pool so that one deadline covers all of its work. Each process lets one health check at a time connect; checks that arrive meanwhile wait for it within the same 3-second deadline. A separate pooler is not needed in the MVP. The design would also work with one that assigns connections per transaction, because it uses only transaction-local settings and locks.
 
 ### Isolation tests
 

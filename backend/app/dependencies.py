@@ -1,5 +1,7 @@
 """Request dependencies shared by endpoints."""
 
+import asyncio
+
 from fastapi import Request
 from sqlalchemy import Engine
 
@@ -14,3 +16,11 @@ def get_engine(request: Request) -> Engine:
     if not isinstance(engine, Engine):
         raise RuntimeError("The application has no database engine")
     return engine
+
+
+def get_health_check_lock(request: Request) -> asyncio.Lock:
+    """Return the lock that lets one health check at a time connect in this process."""
+    lock = request.app.state.health_check_lock
+    if not isinstance(lock, asyncio.Lock):
+        raise RuntimeError("The application has no health check lock")
+    return lock

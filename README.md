@@ -30,7 +30,7 @@ curl http://127.0.0.1:8000/health
 
 Compose starts the services in order: `db`, then `migrate`, which applies the database migrations and exits, then `api`. The API does not start if a migration fails; `docker compose logs migrate` shows why.
 
-The last command prints `{"status":"ok"}`. If the API cannot reach the database, the response is 503 with `{"status":"unavailable"}`. The interactive API documentation is at <http://127.0.0.1:8000/docs>.
+The last command prints `{"status":"ok"}`. If the API cannot connect to the database and run a query within 3 seconds, the response is 503 with `{"status":"unavailable"}`. The interactive API documentation is at <http://127.0.0.1:8000/docs>.
 
 If a port is already in use, change `API_PORT` or `POSTGRES_PORT` in `.env`. Both ports are published on `127.0.0.1` only.
 
@@ -43,16 +43,16 @@ docker compose down                # stop and keep the data
 
 ### Updating an existing database
 
-PostgreSQL creates the roles `ekp_owner` and `ekp_api` only when it starts with an empty volume. A volume created before the migrations were added has no such roles. Add them without losing data:
+PostgreSQL runs the setup in `db/init/` only when it starts with an empty volume. A volume created earlier has no roles `ekp_owner` and `ekp_api`, and no test database. Add them without losing data:
 
 ```bash
-# Add API_DATABASE_* and MIGRATION_DATABASE_* from .env.example to your .env first.
+# Add API_DATABASE_*, MIGRATION_DATABASE_* and TEST_POSTGRES_DB from .env.example to your .env first.
 docker compose up --detach --wait db                                  # apply the new settings
-docker compose exec db bash /docker-entrypoint-initdb.d/10-roles.sh   # create or update the roles
+docker compose exec db bash /docker-entrypoint-initdb.d/10-roles.sh   # create or update roles and test database
 docker compose up --build --detach --wait                             # migrate and start
 ```
 
-The setup script is safe to run again. Run it also after changing `API_DATABASE_PASSWORD` or `MIGRATION_DATABASE_PASSWORD` in `.env`: it sets the new passwords. Changing `POSTGRES_PASSWORD` in `.env` has no effect on an existing volume.
+The setup script is safe to run again and never deletes data. Run it also after changing `API_DATABASE_PASSWORD` or `MIGRATION_DATABASE_PASSWORD` in `.env`: it sets the new passwords. Changing `POSTGRES_PASSWORD` in `.env` has no effect on an existing volume.
 
 ### Run the tests
 
@@ -61,6 +61,8 @@ All tests, including those that need PostgreSQL:
 ```bash
 docker compose run --rm --build test
 ```
+
+The integration tests downgrade migrations and write data, so they use their own database, `TEST_POSTGRES_DB` (`knowledge_platform_test` by default), and never the application database. They refuse to run unless `TEST_POSTGRES_DB` is set, differs from `POSTGRES_DB`, ends with `_test`, and the connected database carries the mark that only the setup script can set. If they report that the test database is missing or not marked, run the setup script as described in [Updating an existing database](#updating-an-existing-database).
 
 Linter, formatting and type checks:
 
@@ -85,7 +87,7 @@ In `backend/`:
 
 ```bash
 uv run pytest                              # fast tests, no database
-uv run --env-file ../.env pytest -m ""     # all tests
+uv run --env-file ../.env pytest -m ""     # all tests, against TEST_POSTGRES_DB
 uv run ruff check . && uv run ruff format --check .
 uv run mypy                                # strict type check of app/ and migrations/
 uv run --env-file ../.env alembic current  # revision of the database
@@ -103,7 +105,9 @@ Settings come from environment variables. [.env.example](.env.example) lists the
 | `API_DATABASE_USER`, `API_DATABASE_PASSWORD` | API | Role `ekp_api` |
 | `MIGRATION_DATABASE_USER`, `MIGRATION_DATABASE_PASSWORD` | Migrations | Role `ekp_owner`, which owns the schema |
 | `POSTGRES_USER`, `POSTGRES_PASSWORD` | Database container only | Superuser for the one-time setup in `db/init/`; the API and migrations never receive it |
-| `DATABASE_POOL_SIZE`, `DATABASE_MAX_OVERFLOW` | API | Connection pool, 5 + 5 by default and at most 10 together |
+| `DATABASE_POOL_SIZE`, `DATABASE_MAX_OVERFLOW` | API | Connection pool, 5 + 4 by default and at most 9 together: the API may use 10 connections, and the health check has one of its own, which concurrent checks take in turn |
+| `MIGRATION_LOCK_WAIT_SECONDS` | Migrations | How long a run waits for another run to finish, 60 by default |
+| `TEST_POSTGRES_DB` | Database setup, tests | Database of the integration tests; leave it out where no tests run |
 
 The API does not start if `POSTGRES_DB` or `API_DATABASE_PASSWORD` is missing, and the migrations do not run without `MIGRATION_DATABASE_PASSWORD`. Passwords may contain any character except a single quote; put a password in single quotes in `.env` if it contains `$`, `#` or spaces.
 
@@ -114,13 +118,14 @@ backend/
   app/
     main.py        application factory
     config.py      settings from the environment
-    db.py          SQLAlchemy engine and transactions
+    db.py          SQLAlchemy engine, transactions and the health check query
+    dependencies.py  request dependencies, such as the engine
     api/           HTTP endpoints
   migrations/      Alembic migrations; versions/ holds the revisions
   alembic.ini      Alembic configuration, without credentials
-  tests/           fast tests; integration/ needs PostgreSQL
+  tests/           fast tests; integration/ needs PostgreSQL and the test database
   Dockerfile       runtime and test images
-db/init/           one-time database setup: roles and pgvector
+db/init/           one-time database setup: roles, pgvector and the test database
 compose.yaml       database, migrations, API and test runner
 ```
 

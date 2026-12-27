@@ -2,14 +2,17 @@
 
 The engine is synchronous. Call it only from synchronous code: FastAPI runs `def`
 endpoints and dependencies in a thread pool, so they do not block the event loop.
+The health check is the exception: it has its own asynchronous connection, so that a
+single deadline can cover all of its work (see `is_database_reachable`).
 """
 
+import asyncio
 import logging
 from collections.abc import Iterator
 from contextlib import contextmanager
 
-from sqlalchemy import URL, Connection, Engine, NullPool, create_engine, text
-from sqlalchemy.exc import SQLAlchemyError
+import psycopg
+from sqlalchemy import URL, Connection, Engine, NullPool, create_engine
 
 from app.config import MigrationSettings, Settings
 
@@ -77,12 +80,47 @@ def transaction(engine: Engine) -> Iterator[Connection]:
         yield connection
 
 
-def is_database_available(engine: Engine) -> bool:
-    """Return whether PostgreSQL accepts a connection and answers a query."""
+# docs/api.md: the health check reports the database as unavailable unless it can
+# connect and run a query within this time.
+HEALTH_CHECK_DEADLINE_SECONDS = 3.0
+
+
+async def is_database_reachable(
+    settings: Settings, lock: asyncio.Lock, deadline: float = HEALTH_CHECK_DEADLINE_SECONDS
+) -> bool:
+    """Return whether PostgreSQL accepts the API role and answers a query within `deadline`.
+
+    One deadline covers waiting for `lock`, connecting, authenticating and the query.
+    When it passes, the attempt is cancelled and its connection closed, so nothing keeps
+    running afterwards. The server ends the query at the same deadline, even if the
+    client cannot reach it. The connection is not taken from the pool: a pool cannot
+    bound its own waiting time per call, and a blocked call in a thread cannot be
+    cancelled.
+
+    `lock` is one per process (see app.main): checks that arrive together connect one at
+    a time, so the health check never uses more than its one connection of the API's 10.
+    """
+    loop = asyncio.get_running_loop()
     try:
-        with engine.connect() as connection:
-            connection.execute(text("SELECT 1"))
-    except SQLAlchemyError as error:
+        async with asyncio.timeout(deadline) as scope, lock:
+            when = scope.when()
+            remaining = deadline if when is None else when - loop.time()
+            connection = await psycopg.AsyncConnection.connect(
+                host=settings.postgres_host,
+                port=settings.postgres_port,
+                dbname=settings.postgres_db,
+                user=settings.api_database_user,
+                password=settings.api_database_password.get_secret_value(),
+                connect_timeout=settings.database_connect_timeout,
+                application_name="ekp-health",
+                # The time left after waiting for the lock, not the whole deadline.
+                options=f"-c statement_timeout={max(1, int(remaining * 1000))}",
+            )
+            try:
+                await connection.execute("SELECT 1")
+            finally:
+                await connection.close()
+    except (psycopg.Error, OSError, TimeoutError) as error:
         # Only the type: the message can contain connection details.
         logger.warning("Database check failed: %s", type(error).__name__)
         return False

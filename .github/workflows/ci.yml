@@ -123,10 +123,19 @@ jobs:
           echo "$body"
           test "$body" = '{"status":"ok"}'
 
-      # The image runs every test, including those marked "integration".
+      # The image runs every test, including those marked "integration". They use the
+      # separate test database and refuse to run against the application database.
       - name: Run all tests against PostgreSQL with pgvector
         timeout-minutes: 5
         run: docker compose run --rm -T test
+
+      # The tests downgrade and upgrade their own database; the application one must be
+      # where the migrations left it, and the API must still answer.
+      - name: Check the application database after the tests
+        timeout-minutes: 2
+        run: |
+          docker compose run --rm -T migrate alembic current --check-heads
+          curl --silent --show-error --fail --max-time 10 http://127.0.0.1:8000/health
 
       # GitHub masks the passwords in the console, but not in uploaded files. PostgreSQL
       # writes them escaped, so the escaped forms are removed too.
