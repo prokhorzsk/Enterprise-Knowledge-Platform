@@ -66,21 +66,54 @@ jobs:
         with:
           persist-credentials: false
 
-      # The same file that developers copy, with a random password for this run only.
+      # The same file that developers copy, with random passwords for this run only. They
+      # contain characters that need escaping in SQL, URLs and shells, so every component
+      # that handles them is tested. Single quotes are left out: .env uses them for quoting.
       - name: Create .env
         run: |
-          password="$(openssl rand -hex 24)"
-          echo "::add-mask::$password"
-          sed "s/^POSTGRES_PASSWORD=.*/POSTGRES_PASSWORD=$password/" .env.example > .env
+          python3 - <<'PY'
+          import pathlib, secrets, string
+
+          special = '!"#$%&()*+,-./:;<=>?@[\\]^_`{|}~ '
+          alphabet = string.ascii_letters + string.digits + special
+
+          def random_part():
+              return "".join(secrets.choice(alphabet) for _ in range(12))
+
+          lines = []
+          for line in pathlib.Path(".env.example").read_text().splitlines():
+              name, separator, _ = line.partition("=")
+              if separator and name.endswith("_PASSWORD") and not name.startswith("#"):
+                  password = random_part() + '$"\\@:/ %#' + random_part()
+                  # Workflow commands decode %, CR and LF, so encode them for the mask.
+                  encoded = password.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
+                  print(f"::add-mask::{encoded}")
+                  line = f"{name}='{password}'"
+              lines.append(line)
+          pathlib.Path(".env").write_text("\n".join(lines) + "\n")
+          PY
 
       # Steps have their own limits, because a job that times out skips the log steps below.
       - name: Build images
         timeout-minutes: 10
         run: docker compose --profile test build
 
-      - name: Start PostgreSQL and the API
+      - name: Start PostgreSQL
         timeout-minutes: 5
-        run: docker compose up --detach --wait --wait-timeout 120 db api
+        run: docker compose up --detach --wait --wait-timeout 120 db
+
+      # The second run must find nothing to do, and the database must be at the only head.
+      - name: Run database migrations
+        timeout-minutes: 5
+        run: |
+          docker compose run --rm -T migrate
+          docker compose run --rm -T migrate
+          docker compose run --rm -T migrate alembic current --check-heads
+
+      # The same command as in the README, so the start order of all services is tested.
+      - name: Start the API
+        timeout-minutes: 5
+        run: docker compose up --detach --wait --wait-timeout 120
 
       - name: Check the health endpoint
         timeout-minutes: 1
@@ -90,24 +123,54 @@ jobs:
           echo "$body"
           test "$body" = '{"status":"ok"}'
 
-      # The image runs every test, including those marked "integration".
+      # The image runs every test, including those marked "integration". They use the
+      # separate test database and refuse to run against the application database.
       - name: Run all tests against PostgreSQL with pgvector
         timeout-minutes: 5
         run: docker compose run --rm -T test
 
-      # GitHub masks the password in the console, but not in uploaded files.
+      # The tests downgrade and upgrade their own database; the application one must be
+      # where the migrations left it, and the API must still answer.
+      - name: Check the application database after the tests
+        timeout-minutes: 2
+        run: |
+          docker compose run --rm -T migrate alembic current --check-heads
+          curl --silent --show-error --fail --max-time 10 http://127.0.0.1:8000/health
+
+      # GitHub masks the passwords in the console, but not in uploaded files. PostgreSQL
+      # writes them escaped, so the escaped forms are removed too.
       # Do not add "docker inspect" or "docker compose config" here: they print the environment.
       - name: Collect container logs
         if: failure()
         timeout-minutes: 1
         run: |
-          password="$(sed -n 's/^POSTGRES_PASSWORD=//p' .env)"
-          test -n "$password"
           mkdir diagnostics
           {
             docker compose ps --all
             docker compose logs --no-color --timestamps
-          } 2>&1 | sed "s/$password/***/g" | tee diagnostics/containers.log
+          } 2>&1 | python3 -c '
+          import pathlib, sys, urllib.parse
+
+          passwords = [
+              line.partition("=")[2].strip("\x27")
+              for line in pathlib.Path(".env").read_text().splitlines()
+              if line.partition("=")[0].endswith("_PASSWORD")
+          ]
+          if not all(passwords):
+              sys.exit("No passwords found in .env")
+          forms = set()
+          for password in passwords:
+              forms |= {
+                  password,
+                  password.replace("\\", "\\\\"),
+                  urllib.parse.quote(password, safe=""),
+                  urllib.parse.quote_plus(password),
+              }
+          text = sys.stdin.read()
+          for form in sorted(forms, key=len, reverse=True):
+              text = text.replace(form, "***")
+          sys.stdout.write(text)
+          ' | tee diagnostics/containers.log
 
       - name: Upload container logs
         if: failure()

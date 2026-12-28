@@ -4,9 +4,11 @@ version = "0.1.0"
 description = "Backend of the Enterprise Knowledge Platform"
 requires-python = ">=3.12,<3.13"
 dependencies = [
+    "alembic>=1.20,<1.21",
     "fastapi>=0.168,<0.169",
     "psycopg[binary]>=3.3,<4",
     "pydantic-settings>=2.16,<3",
+    "sqlalchemy>=2.1,<2.2",
     "uvicorn>=0.56,<0.57",
 ]
 
@@ -26,11 +28,12 @@ package = false
 testpaths = ["tests"]
 pythonpath = ["."]
 # Integration tests need PostgreSQL. Run everything with: pytest -m ""
-addopts = "--strict-markers -m 'not integration'"
+# --tb=short: long tracebacks print function arguments, which can hold passwords.
+addopts = "--strict-markers --tb=short -m 'not integration'"
 markers = ["integration: needs a running PostgreSQL with pgvector"]
 
 [tool.mypy]
-files = ["app"]
+files = ["app", "migrations"]
 strict = true
 enable_error_code = ["ignore-without-code"]
 # Without the plugin, mypy does not know that Settings() reads its fields from the environment.

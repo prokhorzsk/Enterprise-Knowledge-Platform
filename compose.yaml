@@ -1,16 +1,21 @@
 name: enterprise-knowledge-platform
 
-x-backend: &backend
-  environment:
-    POSTGRES_HOST: db
-    POSTGRES_PORT: "5432"
-    POSTGRES_DB: ${POSTGRES_DB:?copy .env.example to .env}
-    POSTGRES_USER: ${POSTGRES_USER:?copy .env.example to .env}
-    POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?copy .env.example to .env}
-    API_DOCS_ENABLED: ${API_DOCS_ENABLED:-false}
-  depends_on:
-    db:
-      condition: service_healthy
+# Each service receives only the credentials it uses. POSTGRES_USER and POSTGRES_PASSWORD
+# belong to the superuser of the database image and are given to the db service alone.
+x-database-location: &database-location
+  POSTGRES_HOST: db
+  POSTGRES_PORT: "5432"
+  POSTGRES_DB: ${POSTGRES_DB:?copy .env.example to .env}
+
+x-api-credentials: &api-credentials
+  API_DATABASE_USER: ${API_DATABASE_USER:-ekp_api}
+  API_DATABASE_PASSWORD: ${API_DATABASE_PASSWORD:?copy .env.example to .env}
+
+x-migration-credentials: &migration-credentials
+  MIGRATION_DATABASE_USER: ${MIGRATION_DATABASE_USER:-ekp_owner}
+  MIGRATION_DATABASE_PASSWORD: ${MIGRATION_DATABASE_PASSWORD:?copy .env.example to .env}
+
+x-hardening: &hardening
   read_only: true
   tmpfs:
     - /tmp:size=64m
@@ -26,10 +31,14 @@ services:
       POSTGRES_DB: ${POSTGRES_DB:?copy .env.example to .env}
       POSTGRES_USER: ${POSTGRES_USER:?copy .env.example to .env}
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?copy .env.example to .env}
+      # Read by db/init/10-roles.sh to create the roles and the test database.
+      <<: [*api-credentials, *migration-credentials]
+      TEST_POSTGRES_DB: ${TEST_POSTGRES_DB:-}
     ports:
       - "127.0.0.1:${POSTGRES_PORT:-5433}:5432"
     volumes:
       - db-data:/var/lib/postgresql/data
+      - ./db/init:/docker-entrypoint-initdb.d:ro
     healthcheck:
       # Over TCP: the temporary server used during initialisation listens on a socket only.
       test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U \"$$POSTGRES_USER\" -d \"$$POSTGRES_DB\""]
@@ -38,11 +47,33 @@ services:
       retries: 12
       start_period: 10s
 
-  api:
-    <<: *backend
+  # Applies database migrations, then exits.
+  migrate:
+    <<: *hardening
     build:
       context: backend
       target: runtime
+    command: ["alembic", "upgrade", "head"]
+    environment:
+      <<: [*database-location, *migration-credentials]
+    restart: "no"
+    depends_on:
+      db:
+        condition: service_healthy
+
+  api:
+    <<: *hardening
+    build:
+      context: backend
+      target: runtime
+    environment:
+      <<: [*database-location, *api-credentials]
+      API_DOCS_ENABLED: ${API_DOCS_ENABLED:-false}
+    depends_on:
+      db:
+        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
     ports:
       - "127.0.0.1:${API_PORT:-8000}:8000"
     healthcheck:
@@ -57,12 +88,21 @@ services:
       start_period: 10s
 
   # Runs only on request: docker compose run --rm --build test
+  # The tests check both roles, so this service has both sets of credentials. They run
+  # against TEST_POSTGRES_DB and migrate it themselves; POSTGRES_DB is passed only so
+  # that they can refuse to touch it (backend/tests/database_guard.py).
   test:
-    <<: *backend
+    <<: *hardening
     profiles: [test]
     build:
       context: backend
       target: test
+    environment:
+      <<: [*database-location, *api-credentials, *migration-credentials]
+      TEST_POSTGRES_DB: ${TEST_POSTGRES_DB:-}
+    depends_on:
+      db:
+        condition: service_healthy
 
 volumes:
   db-data:
