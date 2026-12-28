@@ -83,6 +83,8 @@ def transaction(engine: Engine) -> Iterator[Connection]:
 # docs/api.md: the health check reports the database as unavailable unless it can
 # connect and run a query within this time.
 HEALTH_CHECK_DEADLINE_SECONDS = 3.0
+# How often a check that has passed its deadline is cancelled again until it stops.
+_STOP_INTERVAL_SECONDS = 0.01
 
 
 async def is_database_reachable(
@@ -91,37 +93,76 @@ async def is_database_reachable(
     """Return whether PostgreSQL accepts the API role and answers a query within `deadline`.
 
     One deadline covers waiting for `lock`, connecting, authenticating and the query.
-    When it passes, the attempt is cancelled and its connection closed, so nothing keeps
-    running afterwards. The server ends the query at the same deadline, even if the
-    client cannot reach it. The connection is not taken from the pool: a pool cannot
-    bound its own waiting time per call, and a blocked call in a thread cannot be
-    cancelled.
+    When it passes, the check is stopped at once and its connection closed, so nothing
+    keeps running afterwards and the call returns at the deadline (see `_stop`).
 
     `lock` is one per process (see app.main): checks that arrive together connect one at
     a time, so the health check never uses more than its one connection of the API's 10.
+    The connection is not taken from the pool: a pool cannot bound its own waiting time
+    per call, and a blocked call in a thread cannot be cancelled.
     """
     loop = asyncio.get_running_loop()
+    ends_at = loop.time() + deadline
+    check = asyncio.create_task(_connect_and_query(settings, lock, ends_at))
     try:
-        async with asyncio.timeout(deadline) as scope, lock:
-            when = scope.when()
-            remaining = deadline if when is None else when - loop.time()
-            connection = await psycopg.AsyncConnection.connect(
-                host=settings.postgres_host,
-                port=settings.postgres_port,
-                dbname=settings.postgres_db,
-                user=settings.api_database_user,
-                password=settings.api_database_password.get_secret_value(),
-                connect_timeout=settings.database_connect_timeout,
-                application_name="ekp-health",
-                # The time left after waiting for the lock, not the whole deadline.
-                options=f"-c statement_timeout={max(1, int(remaining * 1000))}",
-            )
-            try:
-                await connection.execute("SELECT 1")
-            finally:
-                await connection.close()
-    except (psycopg.Error, OSError, TimeoutError) as error:
-        # Only the type: the message can contain connection details.
-        logger.warning("Database check failed: %s", type(error).__name__)
-        return False
-    return True
+        await asyncio.wait({check}, timeout=deadline)
+    finally:
+        await _stop(check)
+    # A check cancelled by `_stop` did not finish within the deadline.
+    error = TimeoutError() if check.cancelled() else check.exception()
+    if error is None:
+        return True
+    if not isinstance(error, psycopg.Error | OSError):
+        raise error  # a bug, not an unreachable database
+    # Only the type: the message can contain connection details.
+    logger.warning("Database check failed: %s", type(error).__name__)
+    return False
+
+
+async def _connect_and_query(settings: Settings, lock: asyncio.Lock, ends_at: float) -> None:
+    loop = asyncio.get_running_loop()
+    async with lock:
+        connection = await psycopg.AsyncConnection.connect(
+            host=settings.postgres_host,
+            port=settings.postgres_port,
+            dbname=settings.postgres_db,
+            user=settings.api_database_user,
+            password=settings.api_database_password.get_secret_value(),
+            connect_timeout=settings.database_connect_timeout,
+            application_name="ekp-health",
+            # No transaction: with one, psycopg would first send BEGIN, a round trip more.
+            autocommit=True,
+        )
+        try:
+            # The server stops the query by itself when the deadline passes, even if the
+            # client can no longer reach it. statement_timeout counts from the start of
+            # each statement, so it is the time left now, after waiting for the lock and
+            # connecting, and it is sent in the same message as the query, which costs
+            # no round trip. PostgreSQL 13 and later time each statement of a message
+            # separately, so the SELECT runs under the new value.
+            left_ms = max(1, int((ends_at - loop.time()) * 1000))
+            await connection.execute(f"SET statement_timeout = {left_ms}; SELECT 1")
+        finally:
+            await connection.close()
+
+
+async def _stop(check: asyncio.Task[None]) -> None:
+    """Stop `check` now, closing its connection, and wait only until it has stopped.
+
+    A cancelled query does not stop at once: psycopg asks the server to cancel it and
+    waits up to 10 seconds for the answer, to keep the connection usable. Cancelled
+    again meanwhile, it closes the connection instead (psycopg issue #1435). The check
+    discards its connection anyway, so it is cancelled until it stops. Its lock and its
+    connection are released before this returns, so the next check never adds one.
+    """
+    interrupted = False
+    while not check.done():
+        check.cancel()
+        try:
+            await asyncio.wait({check}, timeout=_STOP_INTERVAL_SECONDS)
+        except asyncio.CancelledError:
+            # The request itself was cancelled: stop the check all the same, then pass
+            # the cancellation on.
+            interrupted = True
+    if interrupted:
+        raise asyncio.CancelledError

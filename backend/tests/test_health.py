@@ -16,6 +16,7 @@ from app import db
 from app.config import Settings
 from app.db import HEALTH_CHECK_DEADLINE_SECONDS, is_database_reachable
 from app.main import create_app
+from tests.fake_postgres import HangingAfterLogin
 
 pytestmark = pytest.mark.usefixtures("fake_environment")
 
@@ -119,7 +120,8 @@ def test_concurrent_checks_share_one_connection_and_one_deadline(
     assert [response.status_code for response in responses] == [503] * 4
     assert elapsed < HEALTH_CHECK_DEADLINE_SECONDS + 1.0
     assert most_open == 1
-    assert 1 <= silent_server.accepted < 4
+    # Each request may connect in turn once the one before it gave up; never two at once.
+    assert silent_server.accepted >= 1
 
 
 def test_unavailable_database_gives_503_at_once() -> None:
@@ -182,20 +184,50 @@ def test_slow_connect_is_cancelled(monkeypatch: pytest.MonkeyPatch) -> None:
     assert cancelled == [True]
 
 
-def test_server_side_limit_matches_deadline(monkeypatch: pytest.MonkeyPatch) -> None:
-    seen: dict[str, Any] = {}
+class RecordingConnection:
+    """A connection that answers at once and keeps what it was asked."""
 
-    async def connect(**kwargs: Any) -> None:
+    def __init__(self) -> None:
+        self.queries: list[str] = []
+        self.closed = False
+
+    async def execute(self, query: str) -> None:
+        self.queries.append(query)
+
+    async def close(self) -> None:
+        self.closed = True
+
+
+def _record_connect(monkeypatch: pytest.MonkeyPatch) -> tuple[dict[str, Any], RecordingConnection]:
+    seen: dict[str, Any] = {}
+    connection = RecordingConnection()
+
+    async def connect(**kwargs: Any) -> RecordingConnection:
         seen.update(kwargs)
-        raise psycopg.OperationalError("refused")
+        return connection
 
     monkeypatch.setattr(db.psycopg.AsyncConnection, "connect", connect)
-    asyncio.run(is_database_reachable(Settings(), asyncio.Lock()))
+    return seen, connection
 
-    timeout_ms = int(seen["options"].removeprefix("-c statement_timeout="))
-    assert 2900 < timeout_ms <= 3000
+
+def _statement_timeout_ms(query: str) -> int:
+    setting, select = query.split("; ")
+    assert select == "SELECT 1"
+    return int(setting.removeprefix("SET statement_timeout = "))
+
+
+def test_server_side_limit_matches_deadline(monkeypatch: pytest.MonkeyPatch) -> None:
+    seen, connection = _record_connect(monkeypatch)
+
+    assert asyncio.run(is_database_reachable(Settings(), asyncio.Lock())) is True
+
     assert seen["user"] == "test_api"
     assert seen["password"] == "api-secret"
+    assert seen["autocommit"] is True  # no BEGIN, which would cost a round trip
+    assert "options" not in seen
+    [query] = connection.queries  # one message: setting and query together
+    assert 2900 < _statement_timeout_ms(query) <= 3000
+    assert connection.closed
 
 
 def test_failure_is_logged_without_details(caplog: pytest.LogCaptureFixture) -> None:
@@ -269,21 +301,167 @@ def test_waiting_for_the_lock_counts_towards_the_deadline(
 def test_statement_timeout_is_the_time_left_after_waiting(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    seen: dict[str, Any] = {}
+    _, connection = _record_connect(monkeypatch)
 
-    async def connect(**kwargs: Any) -> None:
-        seen.update(kwargs)
-        raise psycopg.OperationalError("refused")
-
-    monkeypatch.setattr(db.psycopg.AsyncConnection, "connect", connect)
-
-    async def check_after_waiting() -> None:
+    async def check_after_waiting() -> bool:
         lock = asyncio.Lock()
         await lock.acquire()
         asyncio.get_running_loop().call_later(0.5, lock.release)
-        await is_database_reachable(Settings(), lock, deadline=2.0)
+        return await is_database_reachable(Settings(), lock, deadline=2.0)
 
-    asyncio.run(check_after_waiting())
+    assert asyncio.run(check_after_waiting()) is True
+    assert 1300 < _statement_timeout_ms(connection.queries[0]) < 1600
 
-    timeout_ms = int(seen["options"].removeprefix("-c statement_timeout="))
-    assert 1300 < timeout_ms < 1600
+
+def test_statement_timeout_is_the_time_left_after_connecting(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    connection = RecordingConnection()
+
+    async def slow_connect(**_: Any) -> RecordingConnection:
+        await asyncio.sleep(0.5)
+        return connection
+
+    monkeypatch.setattr(db.psycopg.AsyncConnection, "connect", slow_connect)
+
+    assert asyncio.run(is_database_reachable(Settings(), asyncio.Lock(), deadline=2.0)) is True
+    assert 1300 < _statement_timeout_ms(connection.queries[0]) < 1600
+
+
+@pytest.fixture
+def hanging_server(monkeypatch: pytest.MonkeyPatch) -> Iterator[HangingAfterLogin]:
+    server = HangingAfterLogin()
+    monkeypatch.setenv("POSTGRES_PORT", str(server.port))
+    monkeypatch.setenv("DATABASE_CONNECT_TIMEOUT", "10")
+    yield server
+    server.close()
+
+
+def _wait_until(condition: Any, timeout: float) -> bool:
+    ends = time.monotonic() + timeout
+    while time.monotonic() < ends:
+        if condition():
+            return True
+        time.sleep(0.02)
+    return bool(condition())
+
+
+def test_database_hanging_after_login_gives_503_within_deadline(
+    hanging_server: HangingAfterLogin,
+) -> None:
+    # The login succeeds, then the server never answers the query, nor the request to
+    # cancel it. psycopg alone would wait up to 10 seconds more to cancel the query.
+    started = time.monotonic()
+    response = TestClient(create_app()).get("/health")
+    elapsed = time.monotonic() - started
+
+    assert response.status_code == 503
+    assert response.json() == {"status": "unavailable"}
+    assert HEALTH_CHECK_DEADLINE_SECONDS - 0.5 < elapsed < HEALTH_CHECK_DEADLINE_SECONDS + 0.5
+    [query] = hanging_server.queries  # sent once, never answered
+    assert query.endswith("; SELECT 1")
+    # Nothing stays connected: neither the session nor a request to cancel its query.
+    assert _wait_until(lambda: hanging_server.connections_open == 0, timeout=1.0)
+    assert hanging_server.most_sessions_open == 1
+
+
+def test_hanging_check_releases_the_lock(hanging_server: HangingAfterLogin) -> None:
+    # A second check after the first one gave up does not wait for it: it connects at
+    # once and runs into its own deadline, not into the end of the first one's.
+    with TestClient(create_app()) as client:
+        first = client.get("/health")
+        started = time.monotonic()
+        second = client.get("/health")
+        elapsed = time.monotonic() - started
+
+    assert [first.status_code, second.status_code] == [503, 503]
+    assert elapsed < HEALTH_CHECK_DEADLINE_SECONDS + 0.5
+    assert len(hanging_server.queries) == 2
+    assert hanging_server.most_sessions_open == 1
+
+
+def test_concurrent_checks_hanging_after_login_use_one_session(
+    hanging_server: HangingAfterLogin,
+) -> None:
+    with TestClient(create_app()) as client, ThreadPoolExecutor(max_workers=4) as pool:
+        started = time.monotonic()
+        responses = list(pool.map(lambda _: client.get("/health"), range(4)))
+        elapsed = time.monotonic() - started
+
+    assert [response.status_code for response in responses] == [503] * 4
+    assert elapsed < HEALTH_CHECK_DEADLINE_SECONDS + 0.5
+    assert hanging_server.most_sessions_open == 1
+    assert _wait_until(lambda: hanging_server.connections_open == 0, timeout=1.0)
+
+
+class StubbornConnection:
+    """A query that, once cancelled, still waits 10 seconds unless cancelled again.
+
+    This is what psycopg does to cancel a query in the server and keep the connection.
+    """
+
+    def __init__(self) -> None:
+        self.cancellations = 0
+        self.closed = False
+
+    async def execute(self, query: str) -> None:
+        try:
+            await asyncio.sleep(30)
+        except asyncio.CancelledError:
+            self.cancellations += 1
+            await asyncio.sleep(10)  # a second cancellation ends this
+            raise
+
+    async def close(self) -> None:
+        self.closed = True
+
+
+def test_check_is_stopped_even_if_cancelling_its_query_waits(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    connection = StubbornConnection()
+
+    async def connect(**_: Any) -> StubbornConnection:
+        return connection
+
+    monkeypatch.setattr(db.psycopg.AsyncConnection, "connect", connect)
+
+    async def check() -> tuple[bool, bool]:
+        lock = asyncio.Lock()
+        reachable = await is_database_reachable(Settings(), lock, deadline=0.3)
+        return reachable, lock.locked()
+
+    started = time.monotonic()
+    reachable, locked = asyncio.run(check())
+
+    assert reachable is False
+    assert time.monotonic() - started < 0.6
+    assert connection.cancellations == 1
+    assert connection.closed
+    assert not locked
+
+
+def test_cancelled_request_stops_its_check(monkeypatch: pytest.MonkeyPatch) -> None:
+    # A client that goes away cancels the request; its check must not keep running.
+    connection = StubbornConnection()
+
+    async def connect(**_: Any) -> StubbornConnection:
+        return connection
+
+    monkeypatch.setattr(db.psycopg.AsyncConnection, "connect", connect)
+
+    async def cancel_request_midway() -> bool:
+        lock = asyncio.Lock()
+        request = asyncio.create_task(is_database_reachable(Settings(), lock))
+        await asyncio.sleep(0.1)
+        request.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await request
+        return lock.locked()
+
+    started = time.monotonic()
+    locked = asyncio.run(cancel_request_midway())
+
+    assert time.monotonic() - started < 0.5
+    assert connection.closed
+    assert not locked
