@@ -511,7 +511,7 @@ These are places where the design interprets or slightly extends the requirement
 | API documentation and FR-1 | The interactive documentation page cannot send a token when a browser opens it. It is off by default and enabled by a setting for local development. It shows no tenant data |
 | Upload buffering | FastAPI writes upload parts above 1 MB to a temporary file. In `compose.yaml` the API's `/tmp` is a 64 MB `tmpfs`, which counts as memory and is smaller than 5 uploads of 20 MB. The upload task must either raise it to at least 128 MB, which then counts towards the API's memory, or move the temporary directory to a disk volume |
 | Database account of the image | `POSTGRES_USER` is created by the database image as a superuser, and it bypasses RLS. It is used only for the one-time setup in `db/init/10-roles.sh` ([data-model.md](data-model.md#database-roles)). The services never receive its credentials: the API connects as `ekp_api` and the migrations as `ekp_owner` |
-| Miro board | The [Miro board](https://miro.com/app/board/uXjVED5vou8=/) is an early draft. In [#10](https://github.com/prokhorzsk/Enterprise-Knowledge-Platform/issues/10) it was compared with this document. It also shows features planned after the MVP, such as hybrid retrieval and document versions. [diagrams.md](diagrams.md) replaces it as the reference |
+| Miro board | The [Miro board](https://miro.com/app/board/uXjVED5vou8=/) is a historical architecture draft and is no longer maintained. It also shows features planned after the MVP, such as hybrid retrieval and document versions. [diagrams.md](diagrams.md), created in [#10](https://github.com/prokhorzsk/Enterprise-Knowledge-Platform/issues/10), replaces it as the reference |
 
 ## 12. Implementation status
 
@@ -525,7 +525,7 @@ The design above is approved. This section records how much of it exists; [diagr
 | CI with the two required checks | [#8](https://github.com/prokhorzsk/Enterprise-Knowledge-Platform/pull/8) |
 | SQLAlchemy engine and transactions, Alembic with an empty baseline migration, the `migrate` service, roles `ekp_owner` and `ekp_api`, a separate test database for the integration tests | [#11](https://github.com/prokhorzsk/Enterprise-Knowledge-Platform/pull/11) |
 
-**Planned for the MVP, in this order**
+**Planned for the MVP.** The order below is indicative. The [GitHub project board](https://github.com/users/prokhorzsk/projects/1) is the primary roadmap and shows the current plan.
 
 1. Schema, Row-Level Security, and the roles `ekp_worker` and `ekp_operator`
 2. Authentication and the operator script
@@ -535,6 +535,6 @@ The design above is approved. This section records how much of it exists; [diagr
 6. Answers, citations and validation
 7. Evaluation dataset, reports and acceptance against AC-1 to AC-18
 
-Each step gets its own issue when work on it starts.
+Each step gets its own issue on the project board when work on it starts, and the order may change there.
 
 **After the MVP:** the features in [requirements, section 10](requirements.md#10-future-releases). They are not part of this design.

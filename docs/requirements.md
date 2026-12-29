@@ -5,7 +5,7 @@
 
 This document defines what the first release must do and how we decide that it is done. Architecture, schema and API contracts belong to [#2](https://github.com/prokhorzsk/Enterprise-Knowledge-Platform/issues/2).
 
-Apart from the health check, nothing described here has been implemented, and nothing has been measured yet. Every number is a limit or a target, not a result. "Must" marks a requirement for the MVP. Requirement IDs are permanent: later additions take the next free number, so IDs are not always in order within a section.
+None of the functional requirements is implemented yet; only the backend foundation and the public health check exist ([architecture, section 12](architecture.md#12-implementation-status)). Nothing has been measured yet. Every number is a limit or a target, not a result. "Must" marks a requirement for the MVP. Requirement IDs are permanent: later additions take the next free number, so IDs are not always in order within a section.
 
 ## 1. Purpose
 

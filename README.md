@@ -9,8 +9,8 @@ Early development. The MVP requirements and architecture are approved, and the b
 
 - [Architecture diagrams](docs/diagrams.md): system, ingestion, RAG pipeline, document lifecycle, tenant isolation and CI
 - Design documents: [requirements](docs/requirements.md), [architecture](docs/architecture.md), [data model](docs/data-model.md), [API](docs/api.md)
-- [Development backlog](https://github.com/prokhorzsk/Enterprise-Knowledge-Platform/issues) and [project board](https://github.com/users/prokhorzsk/projects/1)
-- [Miro board](https://miro.com/app/board/uXjVED5vou8=/): historical architecture draft, kept for reference. It includes ideas planned after the MVP; the documents above take precedence
+- [Project board](https://github.com/users/prokhorzsk/projects/1): the primary roadmap, and the [issues](https://github.com/prokhorzsk/Enterprise-Knowledge-Platform/issues) behind it
+- [Miro board](https://miro.com/app/board/uXjVED5vou8=/): historical architecture draft, no longer maintained. It includes ideas planned after the MVP; the documents above take precedence
 
 ## Initial scope
 
@@ -105,7 +105,7 @@ Settings come from environment variables. [.env.example](.env.example) lists the
 | --- | --- | --- |
 | `POSTGRES_HOST`, `POSTGRES_PORT`, `POSTGRES_DB` | API, migrations | Where the database is |
 | `API_DATABASE_USER`, `API_DATABASE_PASSWORD` | API | Role `ekp_api` |
-| `MIGRATION_DATABASE_USER`, `MIGRATION_DATABASE_PASSWORD` | Migrations | Role `ekp_owner`, which owns the schema |
+| `MIGRATION_DATABASE_USER`, `MIGRATION_DATABASE_PASSWORD` | Migrations | Role `ekp_owner`, which owns the tables and functions |
 | `POSTGRES_USER`, `POSTGRES_PASSWORD` | Database container only | Superuser for the one-time setup in `db/init/`; the API and migrations never receive it |
 | `DATABASE_POOL_SIZE`, `DATABASE_MAX_OVERFLOW` | API | Connection pool, 5 + 4 by default and at most 9 together: the API may use 10 connections, and the health check has one of its own, which concurrent checks take in turn |
 | `MIGRATION_LOCK_WAIT_SECONDS` | Migrations | How long a run waits for another run to finish, 60 by default |
