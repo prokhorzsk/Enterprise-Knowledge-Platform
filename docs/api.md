@@ -1,6 +1,6 @@
 # MVP API
 
-**Status:** Revised after architecture review, pending approval by both contributors. Nothing described here is implemented yet.
+**Status:** Approved in [#6](https://github.com/prokhorzsk/Enterprise-Knowledge-Platform/pull/6). Only [`GET /health`](#health) is implemented; the other endpoints are not implemented yet.
 **Tracking issue:** [#2 Design initial architecture and data model](https://github.com/prokhorzsk/Enterprise-Knowledge-Platform/issues/2)
 
 This document is the HTTP contract of the MVP. The reasons behind it are in [architecture.md](architecture.md). FR numbers refer to the [requirements](requirements.md). All values in the examples are invented.

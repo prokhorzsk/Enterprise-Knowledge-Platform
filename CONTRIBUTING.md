@@ -103,7 +103,7 @@ Say clearly which comments must be resolved before merging and which are suggest
 
 Merge only when both checks are green, the other contributor has approved, and all required comments are resolved. Then delete the branch.
 
-GitHub enforces this only if a repository administrator sets up a rule for `main` under **Settings → Rules → Rulesets**:
+GitHub enforces this with a classic branch protection rule for `main`, which a repository administrator manages under **Settings → Branches**:
 
 - require a pull request with 1 approval, and dismiss approvals when new commits are pushed;
 - require the status checks `Lint, types and unit tests` and `Containers and integration tests`;

@@ -3,12 +3,14 @@ Enterprise knowledge management platform with AI-powered document analysis, hybr
 
 ## Project status
 
-Early development. The backend foundation is in place; the capabilities described above are planned, not yet implemented or benchmarked.
+Early development. The MVP requirements and architecture are approved, and the backend foundation is in place: configuration, the health check, database access, migrations and CI. The capabilities described above are planned, not yet implemented or benchmarked. [Implementation status](docs/architecture.md#12-implementation-status) lists what exists and what comes next.
 
 ## Architecture and planning
 
-- [Editable architecture board (Miro)](https://miro.com/app/board/uXjVED5vou8=/)
-- [Development backlog](https://github.com/prokhorzsk/Enterprise-Knowledge-Platform/issues)
+- [Architecture diagrams](docs/diagrams.md): system, ingestion, RAG pipeline, document lifecycle, tenant isolation and CI
+- Design documents: [requirements](docs/requirements.md), [architecture](docs/architecture.md), [data model](docs/data-model.md), [API](docs/api.md)
+- [Development backlog](https://github.com/prokhorzsk/Enterprise-Knowledge-Platform/issues) and [project board](https://github.com/users/prokhorzsk/projects/1)
+- [Miro board](https://miro.com/app/board/uXjVED5vou8=/): historical architecture draft, kept for reference. It includes ideas planned after the MVP; the documents above take precedence
 
 ## Initial scope
 

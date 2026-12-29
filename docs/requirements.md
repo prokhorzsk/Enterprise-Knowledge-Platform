@@ -1,11 +1,11 @@
 # MVP Requirements
 
-**Status:** Revised after review, pending approval by both contributors.
+**Status:** Approved in [#5](https://github.com/prokhorzsk/Enterprise-Knowledge-Platform/pull/5). The clarifications made during the architecture review were approved in [#6](https://github.com/prokhorzsk/Enterprise-Knowledge-Platform/pull/6).
 **Tracking issue:** [#1 Define MVP requirements and acceptance criteria](https://github.com/prokhorzsk/Enterprise-Knowledge-Platform/issues/1)
 
 This document defines what the first release must do and how we decide that it is done. Architecture, schema and API contracts belong to [#2](https://github.com/prokhorzsk/Enterprise-Knowledge-Platform/issues/2).
 
-Nothing described here has been implemented or measured yet. Every number is a limit or a target, not a result. "Must" marks a requirement for the MVP. Requirement IDs are permanent: later additions take the next free number, so IDs are not always in order within a section.
+Apart from the health check, nothing described here has been implemented, and nothing has been measured yet. Every number is a limit or a target, not a result. "Must" marks a requirement for the MVP. Requirement IDs are permanent: later additions take the next free number, so IDs are not always in order within a section.
 
 ## 1. Purpose
 
@@ -311,7 +311,7 @@ The order is indicative. None of this is a commitment, and no MVP work should be
 
 ### Proposed in the architecture
 
-These questions are answered in [architecture.md](architecture.md) as part of [#2](https://github.com/prokhorzsk/Enterprise-Knowledge-Platform/issues/2). The answers apply once both contributors approve it.
+These questions are answered in [architecture.md](architecture.md) as part of [#2](https://github.com/prokhorzsk/Enterprise-Knowledge-Platform/issues/2). Both contributors approved the answers in [#6](https://github.com/prokhorzsk/Enterprise-Knowledge-Platform/pull/6).
 
 | Question | Proposal |
 | --- | --- |
