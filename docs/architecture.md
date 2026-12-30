@@ -1,6 +1,6 @@
 # MVP Architecture
 
-**Status:** Revised after architecture review, pending approval by both contributors. Only the backend foundation exists: configuration, the health check, Docker Compose and CI ([#7](https://github.com/prokhorzsk/Enterprise-Knowledge-Platform/pull/7), [#8](https://github.com/prokhorzsk/Enterprise-Knowledge-Platform/pull/8)). Everything else described here is not implemented yet.
+**Status:** Approved in [#6](https://github.com/prokhorzsk/Enterprise-Knowledge-Platform/pull/6). Only the backend foundation is implemented; [section 12](#12-implementation-status) lists what exists and what comes next. Diagrams of the design are in [diagrams.md](diagrams.md).
 **Tracking issue:** [#2 Design initial architecture and data model](https://github.com/prokhorzsk/Enterprise-Knowledge-Platform/issues/2)
 
 This document explains how the MVP meets the [requirements](requirements.md) (FR, NFR and AC numbers refer to them). The schema and database roles are in [data-model.md](data-model.md), and the HTTP contract is in [api.md](api.md). [Section 10](#10-requirements-coverage) maps components to requirements.
@@ -68,7 +68,7 @@ Both contributors have agreed on this stack. The backend foundation uses it, and
 | Database access | SQLAlchemy Core, Alembic | 2.1, 1.20 | `uv.lock` | Explicit SQL for locking and vector queries; versioned migrations |
 | Dependencies | uv | 0.13.15 | `Dockerfile`, `ci.yml` | One lock file for development, images and CI |
 | Code checks | Ruff, mypy (strict), pytest | 0.17, 2.4, 9.2 | `uv.lock`, development group | Lint and formatting, types of `backend/app` and `backend/migrations`, unit and integration tests |
-| CI | GitHub Actions | Actions pinned to commit hashes | `ci.yml` | Two required checks: code (lint, types, unit tests), and containers (images, Compose, `/health`, integration tests with pgvector) |
+| CI | GitHub Actions | Actions pinned to commit hashes | `ci.yml` | Two required checks: code (lint, types, unit tests), and containers (images, Compose, migrations, `/health`, integration tests with pgvector in a separate test database) |
 | Local environment | Docker Compose | Compose v2 | `compose.yaml` | Today `db`, `migrate`, `api` and `test`. `worker` is added by the task that needs it |
 
 The libraries below are not in `uv.lock` yet. Each is added with `uv add` by the task that first needs it, at the newest version of the listed line. All support Python 3.12 (checked on PyPI on 22 December 2026).
@@ -494,13 +494,13 @@ The request uses only features that all three models share: structured output, e
 | `evaluation` module: dataset, comparison, report | FR-20, FR-27, FR-28 | NFR-1, NFR-2, NFR-3, NFR-10 | AC-11, AC-12, AC-16, AC-17, AC-18 |
 | Docker Compose, CI, migrations, README | | NFR-4, NFR-5, NFR-8, NFR-11, NFR-12 | AC-10, AC-12 |
 
-## 11. Points to confirm in review
+## 11. Interpretations of the requirements
 
-These are places where the design interprets or slightly extends the requirements, or where the sources disagree.
+These are places where the design interprets or slightly extends the requirements, or where the sources disagree. Both contributors accepted them in [#6](https://github.com/prokhorzsk/Enterprise-Knowledge-Platform/pull/6). Points that a later task must measure or settle remain open until that task.
 
 | Topic | Interpretation |
 | --- | --- |
-| Changes to the requirements | FR-26, FR-30, FR-34, FR-35, FR-38, the error table, AC-7 and AC-15 were clarified to match this design. The main points are that documents being processed count towards the queue limit, and that 3 model calls per answer cover all reasons. Both contributors must approve these changes |
+| Changes to the requirements | FR-26, FR-30, FR-34, FR-35, FR-38, the error table, AC-7 and AC-15 were clarified to match this design. The main points are that documents being processed count towards the queue limit, and that 3 model calls per answer cover all reasons. Approved in [#6](https://github.com/prokhorzsk/Enterprise-Knowledge-Platform/pull/6) |
 | Tenant filter (FR-3) and source check (FR-38) | FR-38 needs to recognize another tenant's chunk, which a tenant filter hides. The function `check_sources` is the only place where this is possible |
 | Status `ready` (FR-8) and re-indexing (FR-16) | Documents indexed with an old model are `ready` but not searchable. Re-indexing therefore happens while the API is stopped |
 | Version entity | Issue #2 names it, the requirements exclude it (see D7) |
@@ -511,4 +511,30 @@ These are places where the design interprets or slightly extends the requirement
 | API documentation and FR-1 | The interactive documentation page cannot send a token when a browser opens it. It is off by default and enabled by a setting for local development. It shows no tenant data |
 | Upload buffering | FastAPI writes upload parts above 1 MB to a temporary file. In `compose.yaml` the API's `/tmp` is a 64 MB `tmpfs`, which counts as memory and is smaller than 5 uploads of 20 MB. The upload task must either raise it to at least 128 MB, which then counts towards the API's memory, or move the temporary directory to a disk volume |
 | Database account of the image | `POSTGRES_USER` is created by the database image as a superuser, and it bypasses RLS. It is used only for the one-time setup in `db/init/10-roles.sh` ([data-model.md](data-model.md#database-roles)). The services never receive its credentials: the API connects as `ekp_api` and the migrations as `ekp_owner` |
-| Miro board | The [architecture board](https://miro.com/app/board/uXjVED5vou8=/) could not be read: on 22 December 2026 it still returned only a page title, without content. Issue #2 asks for it to be reviewed, so a contributor with access must compare it with this document |
+| Miro board | The [Miro board](https://miro.com/app/board/uXjVED5vou8=/) is a historical architecture draft and is no longer maintained. It also shows features planned after the MVP, such as hybrid retrieval and document versions. [diagrams.md](diagrams.md), created in [#10](https://github.com/prokhorzsk/Enterprise-Knowledge-Platform/issues/10), replaces it as the reference |
+
+## 12. Implementation status
+
+The design above is approved. This section records how much of it exists; [diagrams.md](diagrams.md) marks the same in colour.
+
+**Implemented**
+
+| Part | Pull request |
+| --- | --- |
+| Application skeleton, settings from the environment, `GET /health`, Docker Compose with PostgreSQL 17 and pgvector 0.8.7 | [#7](https://github.com/prokhorzsk/Enterprise-Knowledge-Platform/pull/7) |
+| CI with the two required checks | [#8](https://github.com/prokhorzsk/Enterprise-Knowledge-Platform/pull/8) |
+| SQLAlchemy engine and transactions, Alembic with an empty baseline migration, the `migrate` service, roles `ekp_owner` and `ekp_api`, a separate test database for the integration tests | [#11](https://github.com/prokhorzsk/Enterprise-Knowledge-Platform/pull/11) |
+
+**Planned for the MVP.** The order below is indicative. The [GitHub project board](https://github.com/users/prokhorzsk/projects/1) is the primary roadmap and shows the current plan.
+
+1. Schema, Row-Level Security, and the roles `ekp_worker` and `ekp_operator`
+2. Authentication and the operator script
+3. Documents API
+4. Worker and processing pipeline
+5. Vector search
+6. Answers, citations and validation
+7. Evaluation dataset, reports and acceptance against AC-1 to AC-18
+
+Each step gets its own issue on the project board when work on it starts, and the order may change there.
+
+**After the MVP:** the features in [requirements, section 10](requirements.md#10-future-releases). They are not part of this design.

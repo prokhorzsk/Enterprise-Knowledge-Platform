@@ -1,6 +1,6 @@
 # MVP Data Model
 
-**Status:** Revised after architecture review, pending approval by both contributors.
+**Status:** Approved in [#6](https://github.com/prokhorzsk/Enterprise-Knowledge-Platform/pull/6). Only the roles `ekp_owner` and `ekp_api`, the `vector` extension and an empty baseline migration exist ([#11](https://github.com/prokhorzsk/Enterprise-Knowledge-Platform/pull/11)). The tables, policies and functions below are not implemented yet.
 **Tracking issue:** [#2 Design initial architecture and data model](https://github.com/prokhorzsk/Enterprise-Knowledge-Platform/issues/2)
 
 This document defines the PostgreSQL schema, the database roles and the queries that the [architecture](architecture.md) depends on. FR, NFR and AC numbers refer to the [requirements](requirements.md). The SQL is the design reference; later tasks turn it into Alembic migrations. The first migration is an empty baseline; the tables below are added by later revisions. The design targets PostgreSQL 17 with pgvector 0.8.7, the agreed versions.
