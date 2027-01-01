@@ -15,6 +15,16 @@ x-migration-credentials: &migration-credentials
   MIGRATION_DATABASE_USER: ${MIGRATION_DATABASE_USER:-ekp_owner}
   MIGRATION_DATABASE_PASSWORD: ${MIGRATION_DATABASE_PASSWORD:?copy .env.example to .env}
 
+# The worker and the operator script are not services yet. Only the one-time setup and the
+# tests use these roles. An .env from before they existed lacks the passwords: see README.
+x-worker-credentials: &worker-credentials
+  WORKER_DATABASE_USER: ${WORKER_DATABASE_USER:-ekp_worker}
+  WORKER_DATABASE_PASSWORD: ${WORKER_DATABASE_PASSWORD:?add WORKER_DATABASE_PASSWORD to .env, see .env.example}
+
+x-operator-credentials: &operator-credentials
+  OPERATOR_DATABASE_USER: ${OPERATOR_DATABASE_USER:-ekp_operator}
+  OPERATOR_DATABASE_PASSWORD: ${OPERATOR_DATABASE_PASSWORD:?add OPERATOR_DATABASE_PASSWORD to .env, see .env.example}
+
 x-hardening: &hardening
   read_only: true
   tmpfs:
@@ -32,7 +42,7 @@ services:
       POSTGRES_USER: ${POSTGRES_USER:?copy .env.example to .env}
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?copy .env.example to .env}
       # Read by db/init/10-roles.sh to create the roles and the test database.
-      <<: [*api-credentials, *migration-credentials]
+      <<: [*api-credentials, *migration-credentials, *worker-credentials, *operator-credentials]
       TEST_POSTGRES_DB: ${TEST_POSTGRES_DB:-}
     ports:
       - "127.0.0.1:${POSTGRES_PORT:-5433}:5432"
@@ -88,7 +98,7 @@ services:
       start_period: 10s
 
   # Runs only on request: docker compose run --rm --build test
-  # The tests check both roles, so this service has both sets of credentials. They run
+  # The tests check all four roles, so this service has every set of credentials. They run
   # against TEST_POSTGRES_DB and migrate it themselves; POSTGRES_DB is passed only so
   # that they can refuse to touch it (backend/tests/database_guard.py).
   test:
@@ -98,7 +108,12 @@ services:
       context: backend
       target: test
     environment:
-      <<: [*database-location, *api-credentials, *migration-credentials]
+      <<:
+        - *database-location
+        - *api-credentials
+        - *migration-credentials
+        - *worker-credentials
+        - *operator-credentials
       TEST_POSTGRES_DB: ${TEST_POSTGRES_DB:-}
     depends_on:
       db:

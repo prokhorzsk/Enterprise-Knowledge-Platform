@@ -10,9 +10,10 @@ import asyncio
 import logging
 from collections.abc import Iterator
 from contextlib import contextmanager
+from uuid import UUID
 
 import psycopg
-from sqlalchemy import URL, Connection, Engine, NullPool, create_engine
+from sqlalchemy import URL, Connection, Engine, NullPool, create_engine, text
 
 from app.config import MigrationSettings, Settings
 
@@ -77,6 +78,27 @@ def transaction(engine: Engine) -> Iterator[Connection]:
     The connection goes back to the pool in both cases.
     """
     with engine.begin() as connection:
+        yield connection
+
+
+@contextmanager
+def tenant_transaction(engine: Engine, tenant_id: UUID) -> Iterator[Connection]:
+    """Run statements on one tenant's data in one transaction (docs/data-model.md).
+
+    The tenant is set for this transaction only (`set_config(..., true)`), so commit and
+    rollback both remove it, also after an error: the next user of the pooled connection
+    starts without a tenant and, through Row-Level Security, sees no tenant data. Tenant
+    data must be reached only through this helper, never with a session-wide setting or
+    in autocommit mode.
+    """
+    if not isinstance(tenant_id, UUID):
+        # Policies cast the setting to uuid: anything else would only fail later, in SQL.
+        raise TypeError("tenant_id must be a UUID")
+    with engine.begin() as connection:
+        connection.execute(
+            text("SELECT set_config('app.tenant_id', :tenant_id, true)"),
+            {"tenant_id": str(tenant_id)},
+        )
         yield connection
 
 

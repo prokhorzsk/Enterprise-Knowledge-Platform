@@ -6,7 +6,7 @@ superuser of the database image and are used only for the initial database setup
 """
 
 from functools import lru_cache
-from typing import Self
+from typing import Final, Literal, Self
 
 from pydantic import Field, SecretStr, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
@@ -16,6 +16,14 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 MAX_API_CONNECTIONS = 10
 HEALTH_CHECK_CONNECTIONS = 1
 MAX_POOL_CONNECTIONS = MAX_API_CONNECTIONS - HEALTH_CHECK_CONNECTIONS
+
+# PostgreSQL roles, fixed by docs/data-model.md. The migrations grant privileges and write
+# policies for exactly these names, so the settings accept no other (db/init/10-roles.sh
+# refuses other names too).
+OWNER_ROLE: Final = "ekp_owner"
+API_ROLE: Final = "ekp_api"
+WORKER_ROLE: Final = "ekp_worker"
+OPERATOR_ROLE: Final = "ekp_operator"
 
 
 class DatabaseLocation(BaseSettings):
@@ -30,7 +38,7 @@ class DatabaseLocation(BaseSettings):
 class Settings(DatabaseLocation):
     """Settings of the API process."""
 
-    api_database_user: str = Field(default="ekp_api", min_length=1)
+    api_database_user: Literal["ekp_api"] = API_ROLE
     api_database_password: SecretStr = Field(min_length=1)
 
     database_pool_size: int = Field(default=5, ge=1)
@@ -56,7 +64,7 @@ class Settings(DatabaseLocation):
 class MigrationSettings(DatabaseLocation):
     """Settings of the migration job, which runs as the owner of the schema."""
 
-    migration_database_user: str = Field(default="ekp_owner", min_length=1)
+    migration_database_user: Literal["ekp_owner"] = OWNER_ROLE
     migration_database_password: SecretStr = Field(min_length=1)
     database_connect_timeout: int = Field(default=10, ge=2)
     # How long a migration run waits for another one to finish before it gives up.

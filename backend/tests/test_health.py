@@ -221,7 +221,7 @@ def test_server_side_limit_matches_deadline(monkeypatch: pytest.MonkeyPatch) -> 
 
     assert asyncio.run(is_database_reachable(Settings(), asyncio.Lock())) is True
 
-    assert seen["user"] == "test_api"
+    assert seen["user"] == "ekp_api"
     assert seen["password"] == "api-secret"
     assert seen["autocommit"] is True  # no BEGIN, which would cost a round trip
     assert "options" not in seen

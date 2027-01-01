@@ -1,6 +1,6 @@
 # Architecture Diagrams
 
-**Status:** Drawn from the approved [requirements](requirements.md) ([#5](https://github.com/prokhorzsk/Enterprise-Knowledge-Platform/pull/5)) and the approved [architecture](architecture.md), [data model](data-model.md) and [API](api.md) ([#6](https://github.com/prokhorzsk/Enterprise-Knowledge-Platform/pull/6)). They show the state after [#11](https://github.com/prokhorzsk/Enterprise-Knowledge-Platform/pull/11).
+**Status:** Drawn from the approved [requirements](requirements.md) ([#5](https://github.com/prokhorzsk/Enterprise-Knowledge-Platform/pull/5)) and the approved [architecture](architecture.md), [data model](data-model.md) and [API](api.md) ([#6](https://github.com/prokhorzsk/Enterprise-Knowledge-Platform/pull/6)). Green shows the state of `main` after [#11](https://github.com/prokhorzsk/Enterprise-Knowledge-Platform/pull/11); purple shows what the branch of [#13](https://github.com/prokhorzsk/Enterprise-Knowledge-Platform/issues/13) adds before it is merged.
 **Tracking issue:** [#10 Create and align architecture diagrams with MVP documentation](https://github.com/prokhorzsk/Enterprise-Knowledge-Platform/issues/10)
 
 These six diagrams give an overview of the MVP. Two of them have two parts. They add no decisions of their own: if a diagram and a document disagree, the document is right and the diagram must be fixed. Each diagram shows only the main elements; the text below it gives the details.
@@ -8,6 +8,7 @@ These six diagrams give an overview of the MVP. Two of them have two parts. They
 | Colour | Meaning |
 | --- | --- |
 | Green | Implemented: merged into `main` |
+| Purple | Implemented in the branch of [#13](https://github.com/prokhorzsk/Enterprise-Knowledge-Platform/issues/13), not merged into `main` yet |
 | Yellow | Planned for the MVP, not implemented yet |
 | Blue | Outside the system: people, API clients and external services |
 | Grey | Result of a flow: a response, an error or a final state |
@@ -47,7 +48,7 @@ flowchart TB
 
     subgraph dbBox["PostgreSQL · one database"]
         infra[("PostgreSQL 17<br/>pgvector · 2 roles")]
-        schema["Application schema<br/>tables · RLS · functions"]
+        schema["Application schema<br/>tables · RLS · functions<br/>roles ekp_worker, ekp_operator"]
     end
 
     supervisor <-->|"file,<br/>chunks"| pipeline
@@ -59,11 +60,13 @@ flowchart TB
     endpoints -->|"question,<br/>≤ 5 chunks"| claude
 
     classDef done fill:#dcfce7,stroke:#15803d,color:#14532d
+    classDef branch fill:#ede9fe,stroke:#6d28d9,color:#4c1d95
     classDef planned fill:#fef9c3,stroke:#a16207,color:#713f12
     classDef outside fill:#dbeafe,stroke:#1d4ed8,color:#1e3a8a
     classDef group fill:transparent,stroke:#94a3b8,stroke-dasharray:4 3
     class health,infra done
-    class endpoints,supervisor,pipeline,schema planned
+    class schema branch
+    class endpoints,supervisor,pipeline planned
     class client,claude outside
     class apiSvc,workerSvc,dbBox group
 ```
@@ -94,9 +97,9 @@ flowchart TB
 - **Claude API.** The only external service. It receives the question and at most 5 chunks per answer. Indexing and search send nothing outside the deployment.
 - **PostgreSQL.** One database will hold users, original files, the queue, chunks and vectors.
   - Implemented: the database server (PostgreSQL 17), the `vector` extension (pgvector 0.8.7) and the two roles `ekp_owner` and `ekp_api`.
-  - Planned: the application schema, that is the tables, Row-Level Security policies and functions, and the roles `ekp_worker` and `ekp_operator`.
+  - Implemented in the branch of #13, not merged yet: the application schema, that is the six tables, Row-Level Security policies and functions, and the roles `ekp_worker` and `ekp_operator`.
   - No role is a superuser or has `BYPASSRLS`. RLS binds the roles of the running services; `ekp_owner` is not bound, as [diagram 5](#5-security-and-tenant-isolation) explains.
-- **Migration job.** Applies the Alembic migrations as `ekp_owner`, the role that owns the tables and functions. So far there is only an empty baseline migration.
+- **Migration job.** Applies the Alembic migrations as `ekp_owner`, the role that owns the tables and functions. In `main` there is only an empty baseline migration; the branch of #13 adds the schema in three more.
 - **Operator script.** Will create tenants, users and tokens as `ekp_operator`. The operator is a trusted person, because they can issue a token for any tenant's user.
 
 Sources: [architecture, sections 1 and 2](architecture.md#1-overview), [database roles](data-model.md#database-roles).
@@ -326,11 +329,13 @@ flowchart TB
     request --> reqPath
     reqPath -.->|"called within requests,<br/>run with owner rights"| ownerRights
 
+    classDef branch fill:#ede9fe,stroke:#6d28d9,color:#4c1d95
     classDef planned fill:#fef9c3,stroke:#a16207,color:#713f12
     classDef outside fill:#dbeafe,stroke:#1d4ed8,color:#1e3a8a
     classDef result fill:#f8fafc,stroke:#64748b,color:#1e293b
     classDef group fill:transparent,stroke:#94a3b8,stroke-dasharray:4 3
-    class identity,filter,rls,fk,definer planned
+    class rls,fk,definer branch
+    class identity,filter planned
     class request outside
     class rows result
     class reqPath,ownerRights group
@@ -365,7 +370,7 @@ Four layers protect tenant data on the request path, and each still works if the
 - The operator role manages tenants, users and tokens and cannot read documents, files or chunks. It can issue a token for any tenant's user, though, so the operator remains a trusted person.
 - Not shown: the pipeline subprocess receives no credentials ([diagram 1](#1-system-architecture)), and Claude receives only chunks that passed the source check ([diagram 3](#3-rag-pipeline)).
 
-Today only `ekp_owner` and `ekp_api` exist. The tables, policies, functions and the other two roles are added by later tasks.
+In `main`, only `ekp_owner` and `ekp_api` exist. The branch of #13 adds the tables, policies, functions, the other two roles and the helper `tenant_transaction()` (layers 3 and 4, purple). Layers 1 and 2 stay planned: authentication and the queries of the application come with the API and the worker.
 
 Sources: [tenant isolation](data-model.md#tenant-isolation), [database roles](data-model.md#database-roles), [functions that work across tenants](data-model.md#functions-that-work-across-tenants), [architecture, section 8](architecture.md#8-security-and-privacy).
 

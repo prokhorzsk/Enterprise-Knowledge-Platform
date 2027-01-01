@@ -4,17 +4,21 @@ from collections.abc import Iterator
 import pytest
 from alembic import command
 from alembic.config import Config
-from sqlalchemy import Engine
+from sqlalchemy import Engine, text
 
-from app.config import MigrationSettings, Settings
+from app.config import OPERATOR_ROLE, WORKER_ROLE, MigrationSettings, Settings
 from app.db import create_api_engine, create_migration_engine
 from tests.database_guard import (
     alembic_config_for,
     check_connected_database,
     configured_test_database,
     guard_engine,
+    role_engine,
     verified_owner_connection,
 )
+
+# Every table of the schema, emptied before each test that uses `database`.
+SCHEMA_TABLES = ("chunks", "document_files", "documents", "access_tokens", "users", "tenants")
 
 
 @pytest.fixture(scope="session")
@@ -64,6 +68,34 @@ def api_engine(use_test_database: str) -> Iterator[Engine]:
     engine = guard_engine(create_api_engine(Settings()), use_test_database)
     yield engine
     engine.dispose()
+
+
+@pytest.fixture
+def worker_engine(use_test_database: str) -> Iterator[Engine]:
+    engine = role_engine(WORKER_ROLE, use_test_database)
+    yield engine
+    engine.dispose()
+
+
+@pytest.fixture
+def operator_engine(use_test_database: str) -> Iterator[Engine]:
+    engine = role_engine(OPERATOR_ROLE, use_test_database)
+    yield engine
+    engine.dispose()
+
+
+@pytest.fixture
+def database(use_test_database: str, owner_engine: Engine) -> Engine:
+    """The test database at the latest revision, with empty tables. Returns the owner's engine.
+
+    The owner is not bound by Row-Level Security, so tests prepare their data with it and
+    then act as the role under test.
+    """
+    with verified_owner_connection(use_test_database) as connection:
+        command.upgrade(alembic_config_for(connection), "head")
+    with owner_engine.begin() as connection:
+        connection.execute(text(f"TRUNCATE {', '.join(SCHEMA_TABLES)}"))
+    return owner_engine
 
 
 @pytest.fixture
