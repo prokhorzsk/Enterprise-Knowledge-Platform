@@ -7,16 +7,25 @@ too, but is not enough on its own: the mark proves that the setup created the da
 for tests, and only the superuser can set it.
 """
 
+import os
 from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
 from alembic.config import Config
-from sqlalchemy import Connection, Engine, event, text
+from sqlalchemy import URL, Connection, Engine, create_engine, event, text
 
-from app.config import MigrationSettings
-from app.db import create_migration_engine
+from app.config import (
+    API_ROLE,
+    OPERATOR_ROLE,
+    OWNER_ROLE,
+    WORKER_ROLE,
+    DatabaseLocation,
+    MigrationSettings,
+    Settings,
+)
+from app.db import create_api_engine, create_migration_engine
 
 BACKEND = Path(__file__).parent.parent
 
@@ -118,3 +127,42 @@ def alembic_config_for(connection: Connection) -> Config:
     config = Config(BACKEND / "alembic.ini")
     config.attributes["connection"] = connection
     return config
+
+
+# The worker and the operator have no settings of their own yet; their tests read the
+# password from the same variables that db/init/10-roles.sh reads.
+_PASSWORD_VARIABLES = {
+    WORKER_ROLE: "WORKER_DATABASE_PASSWORD",
+    OPERATOR_ROLE: "OPERATOR_DATABASE_PASSWORD",
+}
+
+
+def role_engine(role: str, test_db: str, pool_size: int = 5) -> Engine:
+    """A guarded engine of `role`: every connection it opens is checked to be to `test_db`.
+
+    The API and the owner use the engines of the application, with their real settings.
+    """
+    if role == OWNER_ROLE:
+        engine = create_migration_engine(MigrationSettings())
+    elif role == API_ROLE:
+        engine = create_api_engine(Settings())
+    elif role in _PASSWORD_VARIABLES:
+        location = DatabaseLocation()
+        engine = create_engine(
+            URL.create(
+                "postgresql+psycopg",
+                username=role,
+                password=os.environ[_PASSWORD_VARIABLES[role]],
+                host=location.postgres_host,
+                port=location.postgres_port,
+                database=location.postgres_db,
+            ),
+            pool_size=pool_size,
+            max_overflow=0,
+            pool_timeout=5,
+            hide_parameters=True,
+            connect_args={"connect_timeout": 5, "application_name": f"ekp-test-{role}"},
+        )
+    else:
+        raise ValueError(f"Unknown role {role!r}")
+    return guard_engine(engine, test_db)

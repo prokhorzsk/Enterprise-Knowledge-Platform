@@ -1,6 +1,6 @@
 # MVP Architecture
 
-**Status:** Approved in [#6](https://github.com/prokhorzsk/Enterprise-Knowledge-Platform/pull/6). Only the backend foundation is implemented; [section 12](#12-implementation-status) lists what exists and what comes next. Diagrams of the design are in [diagrams.md](diagrams.md).
+**Status:** Approved in [#6](https://github.com/prokhorzsk/Enterprise-Knowledge-Platform/pull/6). The backend foundation is implemented, and the database schema is in review; [section 12](#12-implementation-status) lists what exists and what comes next. Diagrams of the design are in [diagrams.md](diagrams.md).
 **Tracking issue:** [#2 Design initial architecture and data model](https://github.com/prokhorzsk/Enterprise-Knowledge-Platform/issues/2)
 
 This document explains how the MVP meets the [requirements](requirements.md) (FR, NFR and AC numbers refer to them). The schema and database roles are in [data-model.md](data-model.md), and the HTTP contract is in [api.md](api.md). [Section 10](#10-requirements-coverage) maps components to requirements.
@@ -525,15 +525,20 @@ The design above is approved. This section records how much of it exists; [diagr
 | CI with the two required checks | [#8](https://github.com/prokhorzsk/Enterprise-Knowledge-Platform/pull/8) |
 | SQLAlchemy engine and transactions, Alembic with an empty baseline migration, the `migrate` service, roles `ekp_owner` and `ekp_api`, a separate test database for the integration tests | [#11](https://github.com/prokhorzsk/Enterprise-Knowledge-Platform/pull/11) |
 
+**Implemented in a branch, not merged into `main` yet**
+
+| Part | Issue |
+| --- | --- |
+| The six tables with their constraints and indexes, Row-Level Security and the privileges of every role, the seven `SECURITY DEFINER` functions and `current_tenant_id()`, the roles `ekp_worker` and `ekp_operator`, and `tenant_transaction()`. Layers 3 and 4 of tenant isolation ([data-model.md](data-model.md#tenant-isolation)) | [#13](https://github.com/prokhorzsk/Enterprise-Knowledge-Platform/issues/13) |
+
 **Planned for the MVP.** The order below is indicative. The [GitHub project board](https://github.com/users/prokhorzsk/projects/1) is the primary roadmap and shows the current plan.
 
-1. Schema, Row-Level Security, and the roles `ekp_worker` and `ekp_operator`
-2. Authentication and the operator script
-3. Documents API
-4. Worker and processing pipeline
-5. Vector search
-6. Answers, citations and validation
-7. Evaluation dataset, reports and acceptance against AC-1 to AC-18
+1. Authentication and the operator script
+2. Documents API
+3. Worker and processing pipeline
+4. Vector search
+5. Answers, citations and validation
+6. Evaluation dataset, reports and acceptance against AC-1 to AC-18
 
 Each step gets its own issue on the project board when work on it starts, and the order may change there.
 

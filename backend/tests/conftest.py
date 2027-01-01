@@ -19,9 +19,9 @@ def fake_environment(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("POSTGRES_HOST", "127.0.0.1")
     monkeypatch.setenv("POSTGRES_PORT", "1")  # nothing listens here
     monkeypatch.setenv("POSTGRES_DB", "test")
-    monkeypatch.setenv("API_DATABASE_USER", "test_api")
+    monkeypatch.setenv("API_DATABASE_USER", "ekp_api")
     monkeypatch.setenv("API_DATABASE_PASSWORD", "api-secret")
-    monkeypatch.setenv("MIGRATION_DATABASE_USER", "test_owner")
+    monkeypatch.setenv("MIGRATION_DATABASE_USER", "ekp_owner")
     monkeypatch.setenv("MIGRATION_DATABASE_PASSWORD", "owner-secret")
     for name in (
         "API_DOCS_ENABLED",

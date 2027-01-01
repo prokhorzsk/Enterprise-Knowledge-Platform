@@ -1,6 +1,6 @@
 # MVP Data Model
 
-**Status:** Approved in [#6](https://github.com/prokhorzsk/Enterprise-Knowledge-Platform/pull/6). Only the roles `ekp_owner` and `ekp_api`, the `vector` extension and an empty baseline migration exist ([#11](https://github.com/prokhorzsk/Enterprise-Knowledge-Platform/pull/11)). The tables, policies and functions below are not implemented yet.
+**Status:** Approved in [#6](https://github.com/prokhorzsk/Enterprise-Knowledge-Platform/pull/6). In `main`, only the roles `ekp_owner` and `ekp_api`, the `vector` extension and an empty baseline migration exist ([#11](https://github.com/prokhorzsk/Enterprise-Knowledge-Platform/pull/11)). The branch of [#13](https://github.com/prokhorzsk/Enterprise-Knowledge-Platform/issues/13) implements the roles, schema, policies, privileges and functions below in migrations `0002` to `0004`, and `tenant_transaction()`; it is not merged yet. The key queries run in its tests; the application code that sends them comes with the API and the worker.
 **Tracking issue:** [#2 Design initial architecture and data model](https://github.com/prokhorzsk/Enterprise-Knowledge-Platform/issues/2)
 
 This document defines the PostgreSQL schema, the database roles and the queries that the [architecture](architecture.md) depends on. FR, NFR and AC numbers refer to the [requirements](requirements.md). The SQL is the design reference; later tasks turn it into Alembic migrations. The first migration is an empty baseline; the tables below are added by later revisions. The design targets PostgreSQL 17 with pgvector 0.8.7, the agreed versions.
@@ -107,7 +107,7 @@ ALTER ROLE ekp_worker SET idle_in_transaction_session_timeout = '15s';
 
 The worker role also gets `transaction_timeout = '60s'`, a setting that exists from PostgreSQL 17. It ends a publishing transaction even if the worker is frozen.
 
-This setup runs as the account that the database image creates from `POSTGRES_USER`. That account is a superuser and bypasses RLS, so no service may use it once the roles exist. It is also the only account that can run `CREATE EXTENSION vector`, because pgvector 0.8.7 is not marked as a trusted extension. The extension is therefore created here and not by the `ekp_owner` migrations. `db/init/10-roles.sh` runs this setup. It creates `ekp_owner` and `ekp_api` today; the other roles are added by the tasks that need them.
+This setup runs as the account that the database image creates from `POSTGRES_USER`. That account is a superuser and bypasses RLS, so no service may use it once the roles exist. It is also the only account that can run `CREATE EXTENSION vector`, because pgvector 0.8.7 is not marked as a trusted extension. The extension is therefore created here and not by the `ekp_owner` migrations. `db/init/10-roles.sh` runs this setup for all four roles; it accepts no other role names, because the migrations grant privileges to these.
 
 ## Schema
 
@@ -250,6 +250,7 @@ CREATE INDEX chunks_tenant_idx ON chunks (tenant_id);
 - **Vector size.** `vector(384)` matches the chosen embedding model. A model with another size needs a migration.
 - **Limits in constraints.** The file size limit is repeated in the schema as a safeguard. Raising it needs a migration as well as a setting.
 - **Failure codes** are listed in [api.md](api.md#document-failure-codes). They have no `CHECK`, so adding a code needs no migration.
+- **In the migrations,** each `CHECK` has a name ending in `_check`, such as `documents_lease_deadline_check`, so that errors and tests can refer to it. The functions also get an explicit `REVOKE ALL ... FROM PUBLIC`, which does not rely on the default privileges above. Apart from that, the SQL of the migrations is the SQL of this document.
 
 ## Tenant isolation
 
@@ -726,3 +727,13 @@ The API refuses to start while `index_status` reports outdated documents. Users 
 ## Adding versions later
 
 Atomic replacement of versions is planned for a future release and is not prepared for in the MVP. The likely change is to rename the current `documents` table to `document_versions`, because it already describes one immutable file with its own status, lease and chunks. A new `documents` table would then hold the name and a reference to the active version. Search would join through that reference, and replacing a version would be one update of it.
+
+## Open questions
+
+Deferred when the schema was implemented ([#13](https://github.com/prokhorzsk/Enterprise-Knowledge-Platform/issues/13)). The schema above does not change until each is decided.
+
+| Question | Decide |
+| --- | --- |
+| The API's `UPDATE (deleted_at)` privilege also allows setting `deleted_at` back to `NULL`, although deletion cannot be undone. Should the database prevent restoring a deleted document? | Before the Documents API is complete |
+| `claim_document` takes the limit of active documents, `p_max_active`, from its caller. A misconfigured worker could therefore process more documents at once than intended | When the worker is implemented |
+| `access_tokens` has no index on `(user_id, tenant_id)`, the columns of its foreign key | In the performance analysis |

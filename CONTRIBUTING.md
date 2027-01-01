@@ -62,18 +62,20 @@ mypy checks `backend/app` and `backend/migrations` in strict mode. Fix the types
 Migrations are written by hand with SQLAlchemy Core or SQL; there are no ORM models to generate them from. In `backend/`:
 
 ```bash
-uv run alembic revision --rev-id 0002 -m "add tenants"
+uv run alembic revision --rev-id 0005 -m "add an index"
 ```
 
-- Number revisions in order: `0002`, `0003`, and so on. Keep the history linear, with one head.
+- Number revisions in order: `0005`, `0006`, and so on. Keep the history linear, with one head.
 - Implement `downgrade()` as well. CI runs upgrade, downgrade and upgrade again.
 - Each revision runs in its own transaction. A failed revision is rolled back completely.
-- Migrations run as `ekp_owner`, which owns every table. Grant the service roles what they need in the same revision, following [data-model.md](docs/data-model.md).
+- Migrations run as `ekp_owner`, which owns every table. The role names are fixed: policies and privileges name `ekp_api`, `ekp_worker` and `ekp_operator` directly.
+- Never give a service role a privilege on a table without Row-Level Security. Enable RLS, create the policies and grant the privileges in one revision, following [data-model.md](docs/data-model.md). A revision may create a table without any privileges, as `0002` does. `tests/integration/test_schema.py` fails for a table without RLS, and `test_privileges.py` for any privilege it does not list.
+- New functions are not executable by `PUBLIC`: `0002` changed the owner's default privileges. Grant `EXECUTE` to the one role that needs it, and give a `SECURITY DEFINER` function `SET search_path = public, pg_temp`.
 - Never edit a revision that is already on `main`. Add a new one instead.
 
 ### Integration tests
 
-Integration tests run against `TEST_POSTGRES_DB`, never against `POSTGRES_DB`. A session fixture points the application, Alembic and its subprocesses at the test database, after checking that it is configured, differs from the application database, ends with `_test`, and is marked by `db/init/10-roles.sh`. Tests that downgrade migrations check the mark again just before. Do not bypass these checks, and do not connect to the application database from a test except to read it.
+Integration tests run against `TEST_POSTGRES_DB`, never against `POSTGRES_DB`. A session fixture points the application, Alembic and its subprocesses at the test database, after checking that it is configured, differs from the application database, ends with `_test`, and is marked by `db/init/10-roles.sh`. Tests that downgrade migrations check the mark again just before. Do not bypass these checks, and do not connect to the application database from a test except to read it. Connect as any of the four roles with `role_engine()` from `tests/database_guard.py`, which applies the same check to every connection. The `database` fixture brings the test database to the latest revision and empties its tables; `tests/integration/factories.py` adds rows as the owner, whom RLS does not restrict.
 
 ### Secrets
 

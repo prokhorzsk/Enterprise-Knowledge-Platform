@@ -3,7 +3,7 @@ Enterprise knowledge management platform with AI-powered document analysis, hybr
 
 ## Project status
 
-Early development. The MVP requirements and architecture are approved, and the backend foundation is in place: configuration, the health check, database access, migrations and CI. The capabilities described above are planned, not yet implemented or benchmarked. [Implementation status](docs/architecture.md#12-implementation-status) lists what exists and what comes next.
+Early development. The MVP requirements and architecture are approved, and the backend foundation is in place: configuration, the health check, database access, migrations and CI. The branch of [#13](https://github.com/prokhorzsk/Enterprise-Knowledge-Platform/issues/13) adds the database schema with tenant isolation; it is not merged yet. The capabilities described above are planned, not yet implemented or benchmarked. [Implementation status](docs/architecture.md#12-implementation-status) lists what exists and what comes next.
 
 ## Architecture and planning
 
@@ -18,7 +18,7 @@ The MVP will focus on PDF and text ingestion, tenant-aware retrieval, source-gro
 
 ## Local setup
 
-The backend currently contains only its foundation: the application skeleton, configuration, database access with SQLAlchemy, migrations with Alembic, and a health check.
+The backend currently contains its foundation: the application skeleton, configuration, database access with SQLAlchemy, migrations with Alembic, and a health check. The branch of #13 adds the database schema: tables, Row-Level Security, database functions and two more roles. There are no endpoints for documents yet.
 
 ### Run with Docker
 
@@ -45,16 +45,20 @@ docker compose down                # stop and keep the data
 
 ### Updating an existing database
 
-PostgreSQL runs the setup in `db/init/` only when it starts with an empty volume. A volume created earlier has no roles `ekp_owner` and `ekp_api`, and no test database. Add them without losing data:
+PostgreSQL runs the setup in `db/init/` only when it starts with an empty volume. A volume created earlier lacks the roles added since, `ekp_worker` and `ekp_operator`, and may lack `ekp_owner`, `ekp_api` and the test database too. Add them without losing data:
 
 ```bash
-# Add API_DATABASE_*, MIGRATION_DATABASE_* and TEST_POSTGRES_DB from .env.example to your .env first.
-docker compose up --detach --wait db                                  # apply the new settings
+# First add every variable of .env.example that your .env lacks, with new passwords:
+# WORKER_DATABASE_*, OPERATOR_DATABASE_*, and on older copies API_DATABASE_*,
+# MIGRATION_DATABASE_* and TEST_POSTGRES_DB.
+docker compose up --detach --wait db                                  # apply the new settings; the data stays
 docker compose exec db bash /docker-entrypoint-initdb.d/10-roles.sh   # create or update roles and test database
 docker compose up --build --detach --wait                             # migrate and start
 ```
 
-The setup script is safe to run again and never deletes data. Run it also after changing `API_DATABASE_PASSWORD` or `MIGRATION_DATABASE_PASSWORD` in `.env`: it sets the new passwords. Changing `POSTGRES_PASSWORD` in `.env` has no effect on an existing volume.
+Until `.env` has `WORKER_DATABASE_PASSWORD` and `OPERATOR_DATABASE_PASSWORD`, every `docker compose` command stops with a message naming the missing variable. Until the setup has run, the migrations stop with "Database roles are missing" and change nothing.
+
+The setup script is safe to run again and never deletes data. Run it also after changing a `*_DATABASE_PASSWORD` in `.env`: it sets the new passwords. Changing `POSTGRES_PASSWORD` in `.env` has no effect on an existing volume.
 
 ### Run the tests
 
@@ -106,12 +110,14 @@ Settings come from environment variables. [.env.example](.env.example) lists the
 | `POSTGRES_HOST`, `POSTGRES_PORT`, `POSTGRES_DB` | API, migrations | Where the database is |
 | `API_DATABASE_USER`, `API_DATABASE_PASSWORD` | API | Role `ekp_api` |
 | `MIGRATION_DATABASE_USER`, `MIGRATION_DATABASE_PASSWORD` | Migrations | Role `ekp_owner`, which owns the tables and functions |
+| `WORKER_DATABASE_USER`, `WORKER_DATABASE_PASSWORD` | Database setup, tests | Role `ekp_worker`, for the worker once it exists |
+| `OPERATOR_DATABASE_USER`, `OPERATOR_DATABASE_PASSWORD` | Database setup, tests | Role `ekp_operator`, for the operator script once it exists |
 | `POSTGRES_USER`, `POSTGRES_PASSWORD` | Database container only | Superuser for the one-time setup in `db/init/`; the API and migrations never receive it |
 | `DATABASE_POOL_SIZE`, `DATABASE_MAX_OVERFLOW` | API | Connection pool, 5 + 4 by default and at most 9 together: the API may use 10 connections, and the health check has one of its own, which concurrent checks take in turn |
 | `MIGRATION_LOCK_WAIT_SECONDS` | Migrations | How long a run waits for another run to finish, 60 by default |
 | `TEST_POSTGRES_DB` | Database setup, tests | Database of the integration tests; leave it out where no tests run |
 
-The API does not start if `POSTGRES_DB` or `API_DATABASE_PASSWORD` is missing, and the migrations do not run without `MIGRATION_DATABASE_PASSWORD`. Passwords may contain any character except a single quote; put a password in single quotes in `.env` if it contains `$`, `#` or spaces.
+The role names are fixed, because the migrations grant privileges to exactly these names: a `*_DATABASE_USER` may be left out, but if set it must be the name shown. The API does not start if `POSTGRES_DB` or `API_DATABASE_PASSWORD` is missing, and the migrations do not run without `MIGRATION_DATABASE_PASSWORD`. Each service receives only its own password; only the database setup and the test runner receive all four. Passwords may contain any character except a single quote; put a password in single quotes in `.env` if it contains `$`, `#` or spaces.
 
 ### Structure
 
@@ -120,14 +126,14 @@ backend/
   app/
     main.py        application factory
     config.py      settings from the environment
-    db.py          SQLAlchemy engine, transactions and the health check query
+    db.py          SQLAlchemy engine, transactions, tenant_transaction() and the health check
     dependencies.py  request dependencies, such as the engine
     api/           HTTP endpoints
   migrations/      Alembic migrations; versions/ holds the revisions
   alembic.ini      Alembic configuration, without credentials
   tests/           fast tests; integration/ needs PostgreSQL and the test database
   Dockerfile       runtime and test images
-db/init/           one-time database setup: roles, pgvector and the test database
+db/init/           one-time database setup: the four roles, pgvector and the test database
 compose.yaml       database, migrations, API and test runner
 ```
 

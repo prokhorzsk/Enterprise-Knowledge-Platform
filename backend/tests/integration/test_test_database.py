@@ -6,18 +6,22 @@ import psycopg
 import pytest
 import sqlalchemy.exc
 from alembic import command
+from alembic.script import ScriptDirectory
 from sqlalchemy import Engine, text
 
-from app.config import MigrationSettings, Settings
-from app.db import create_api_engine, create_migration_engine
+from app.config import API_ROLE, OPERATOR_ROLE, OWNER_ROLE, WORKER_ROLE, MigrationSettings
+from app.db import create_migration_engine
 from tests.database_guard import (
     TEST_DATABASE_MARKER,
     UnsafeTestDatabaseError,
     alembic_config_for,
     check_connected_database,
     guard_engine,
+    role_engine,
     verified_owner_connection,
 )
+
+ROLES = [OWNER_ROLE, API_ROLE, WORKER_ROLE, OPERATOR_ROLE]
 
 pytestmark = pytest.mark.integration
 
@@ -86,20 +90,14 @@ def _marks(engine: Engine, *names: str) -> dict[str, str | None]:
         return {name: mark for name, mark in rows}
 
 
-def _engine_of(role: str) -> Engine:
-    if role == "owner":
-        return create_migration_engine(MigrationSettings())
-    return create_api_engine(Settings())
-
-
-@pytest.mark.parametrize("role", ["owner", "api"])
+@pytest.mark.parametrize("role", ROLES)
 def test_roles_cannot_set_or_clear_the_mark(
     role: str, application_database: str, use_test_database: str
 ) -> None:
     # COMMENT ON DATABASE needs the database's owner or a superuser; the setup creates
     # both databases as the superuser. Each attempt runs in a transaction that is rolled
     # back, so even if one succeeded, nothing would stay changed.
-    engine = guard_engine(_engine_of(role), use_test_database)
+    engine = role_engine(role, use_test_database)
     try:
         with engine.connect() as connection:
             quote = connection.dialect.identifier_preparer.quote
@@ -121,7 +119,7 @@ def test_roles_cannot_set_or_clear_the_mark(
     assert marks == {application_database: None, use_test_database: TEST_DATABASE_MARKER}
 
 
-def test_databases_belong_to_neither_service_role(
+def test_databases_belong_to_no_service_role(
     owner_engine: Engine, application_database: str, use_test_database: str
 ) -> None:
     with owner_engine.connect() as connection:
@@ -129,8 +127,7 @@ def test_databases_belong_to_neither_service_role(
             text("SELECT pg_get_userbyid(datdba) FROM pg_database WHERE datname = ANY(:names)"),
             {"names": [application_database, use_test_database]},
         ).scalars()
-        service_roles = {MigrationSettings().migration_database_user, Settings().api_database_user}
-        assert service_roles.isdisjoint(owners)
+        assert set(ROLES).isdisjoint(owners)
 
 
 def test_guarded_engine_refuses_the_application_database(
@@ -155,5 +152,6 @@ def test_migrations_use_only_the_checked_connection(
         monkeypatch.setenv("POSTGRES_PORT", "1")
         command.upgrade(alembic_config_for(connection), "head")
         version = connection.execute(text("SELECT version_num FROM alembic_version")).scalar()
+        head = ScriptDirectory.from_config(alembic_config_for(connection)).get_current_head()
 
-    assert version == "0001"
+    assert version == head
